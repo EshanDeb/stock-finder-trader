@@ -1435,6 +1435,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--init", action="store_true", help="Initialize ledger (does not overwrite unless --reset)")
     parser.add_argument("--reset", action="store_true", help="Reset paper bot ledger to Rs 10L cash")
     parser.add_argument("--run", action="store_true", help="Execute daily post-close cycle")
+    parser.add_argument("--no-discord", action="store_true", help="Skip sending Discord notification after --run")
     parser.add_argument("--test-discord", action="store_true", help="Send the latest snapshot to DISCORD_WEBHOOK_URL")
     parser.add_argument("--with-gemini", action="store_true", help="Enable Gemini Rs 50k/25k/0 veto gate on new BUY orders")
     parser.add_argument("--no-refresh-universe", action="store_true", help="Skip weekly NSE CSV check")
@@ -1463,12 +1464,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         for b in snap["benchmarks"]:
             print(f"  Benchmark {b['symbol']:<14} Rs {b['value']:>12,.0f} ({b['return_pct']:+.2f}%)")
-        if send_discord_notification(snap):
+        if not args.no_discord and send_discord_notification(snap):
             print("Sent Discord notification.")
     if args.test_discord:
         snap = load_bot_snapshot()
         ok = send_discord_notification(snap)
-        print("Sent test Discord notification." if ok else "Discord notification skipped or failed (check DISCORD_WEBHOOK_URL).")
+        if ok:
+            print("Sent Discord notification.")
+        else:
+            print("Discord notification failed (check DISCORD_WEBHOOK_URL).")
+            return 1
     if not (args.init or args.reset or args.run or args.test_discord):
         snap = load_bot_snapshot()
         print(snap["last_run_summary"])
