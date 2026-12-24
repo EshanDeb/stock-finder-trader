@@ -34,7 +34,7 @@
   "est_tax_total": 0.0,
   "total_costs": 0.0,
   "last_run_date": "2026-12-24",
-  "last_run_at": "2026-12-24T17:17:11",
+  "last_run_at": "2026-12-24T17:33:34",
   "last_universe_size": 726,
   "last_screen_passed": 198,
   "last_universe_source": "universe_totalmarket.txt",
@@ -161,6 +161,66 @@
       "stop_ref": 324.98,
       "reason": "rank #13 (12M 180.4%, RS 183.3%)",
       "rank": 13,
+      "alloc_verdict": "APPROVE"
+    },
+    {
+      "action": "BUY",
+      "symbol": "SHREEJISPG.NS",
+      "signal_date": "2026-12-24",
+      "budget": 50000.0,
+      "est_price": 938.3,
+      "est_qty": 53,
+      "stop_ref": 825.33,
+      "reason": "rank #14 (12M 180.4%, RS 183.3%)",
+      "rank": 14,
+      "alloc_verdict": "APPROVE"
+    },
+    {
+      "action": "BUY",
+      "symbol": "ACUTAAS.NS",
+      "signal_date": "2026-12-24",
+      "budget": 50000.0,
+      "est_price": 4540.0,
+      "est_qty": 11,
+      "stop_ref": 3979.85,
+      "reason": "rank #15 (12M 178.6%, RS 181.5%)",
+      "rank": 15,
+      "alloc_verdict": "APPROVE"
+    },
+    {
+      "action": "BUY",
+      "symbol": "SKYGOLD.NS",
+      "signal_date": "2026-12-24",
+      "budget": 50000.0,
+      "est_price": 897.85,
+      "est_qty": 55,
+      "stop_ref": 715.22,
+      "reason": "rank #16 (12M 174.8%, RS 177.7%)",
+      "rank": 16,
+      "alloc_verdict": "APPROVE"
+    },
+    {
+      "action": "BUY",
+      "symbol": "AVALON.NS",
+      "signal_date": "2026-12-24",
+      "budget": 50000.0,
+      "est_price": 2375.5,
+      "est_qty": 21,
+      "stop_ref": 1919.62,
+      "reason": "rank #17 (12M 174.8%, RS 177.6%)",
+      "rank": 17,
+      "alloc_verdict": "APPROVE"
+    },
+    {
+      "action": "BUY",
+      "symbol": "SAILIFE.NS",
+      "signal_date": "2026-12-24",
+      "budget": 50000.0,
+      "est_price": 2250.6,
+      "est_qty": 22,
+      "stop_ref": 1966.54,
+      "reason": "rank #19 (12M 147.5%, RS 150.4%)",
+      "rank": 19,
       "alloc_verdict": "APPROVE"
     }
   ],
@@ -494,5 +554,5 @@
     }
   ],
   "last_veto_checks": [],
-  "last_run_summary": "As of 2026-12-24: scanned 726 stocks (198 passed screen) | filled 0 order(s), queued 10 for next open"
+  "last_run_summary": "As of 2026-12-24: scanned 726 stocks (198 passed screen) | filled 0 order(s), queued 15 for next open"
 }
