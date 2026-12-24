@@ -165,3 +165,42 @@ def test_estimate_net_tax_offsets_stcg_losses():
     assert _estimate_net_tax(trades, stcg_rate=0.20, ltcg_rate=0.125) == 8_000.0
     # Net loss -> 0 tax
     assert _estimate_net_tax([{"action": "SELL", "pnl": -10_000.0, "hold_days": 30}]) == 0.0
+
+
+def test_send_discord_notification_builds_valid_embed(tmp_path, monkeypatch):
+    import json
+    import urllib.request
+    from stock_analyzer.paper_bot import send_discord_notification
+
+    init_state(base_dir=tmp_path)
+    snap = load_bot_snapshot(base_dir=tmp_path)
+    snap["last_run_date"] = "2026-12-24"
+    snap["pending_orders"] = [
+        {"action": "BUY", "symbol": "CUPID.NS", "budget": 50_000.0, "est_qty": 124, "stop_ref": 323.85, "alloc_verdict": "APPROVE"}
+    ]
+
+    captured = {}
+
+    class _FakeResp:
+        status = 204
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    def _fake_open(req, timeout=15):
+        captured["url"] = req.full_url
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return _FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_open)
+    assert send_discord_notification(snap, webhook_url="https://discord.com/api/webhooks/test/abc") is True
+    assert captured["url"] == "https://discord.com/api/webhooks/test/abc"
+    embed = captured["body"]["embeds"][0]
+    assert "2026-12-24" in embed["title"]
+    assert all(len(f["value"]) <= 1024 for f in embed["fields"])
+    assert any("CUPID" in f["value"] for f in embed["fields"])
+
+    # Unconfigured webhook cleanly returns False without calling urlopen
+    monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
+    assert send_discord_notification(snap, webhook_url="", env_path=tmp_path / "missing.env") is False

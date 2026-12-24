@@ -1278,11 +1278,164 @@ def replay_paper_bot(
     }
 
 
+def send_discord_notification(
+    snap: dict[str, Any],
+    webhook_url: Optional[str] = None,
+    env_path: Path | None = None,
+) -> bool:
+    """Post a rich daily Paper Bot summary embed to a Discord webhook.
+
+    Checks `webhook_url`, then `DISCORD_WEBHOOK_URL` env var (GitHub Actions secret),
+    then project `.env`. Never raises on network failure so the daily ledger still saves.
+    """
+    import urllib.request
+    from .llm import _read_project_env
+
+    url = (webhook_url or os.environ.get("DISCORD_WEBHOOK_URL", "") or _read_project_env(env_path).get("DISCORD_WEBHOOK_URL", "")).strip()
+    if not url:
+        return False
+
+    def _inr(v: float | int | None) -> str:
+        if v is None:
+            return "—"
+        return f"₹{round(float(v)):,}"
+
+    def _pct(v: float | None) -> str:
+        if v is None:
+            return "—"
+        return f"{v:+.2f}%"
+
+    def _clip(text: str, limit: int = 1000) -> str:
+        return text if len(text) <= limit else text[: limit - 3] + "..."
+
+    as_of = snap.get("last_run_date") or "—"
+    ret_pct = float(snap.get("total_return_pct", 0.0))
+    color = 0x16A34A if ret_pct >= 0 else 0xDC2626
+
+    # Today's executed trades
+    today_trades = [t for t in snap.get("trades", []) if t.get("date") == as_of]
+    if today_trades:
+        t_lines = []
+        for t in today_trades[:12]:
+            sym = t["symbol"].replace(".NS", "")
+            if t["action"] == "BUY":
+                t_lines.append(f"`BUY ` **{sym}** x{t['qty']} @ ₹{t['price']:.2f}")
+            else:
+                t_lines.append(f"`{t['action']:<4}` **{sym}** x{t['qty']} @ ₹{t['price']:.2f} ({_inr(t['pnl'])}, {t['reason']})")
+        filled_txt = _clip("\n".join(t_lines))
+    else:
+        filled_txt = "No fills today."
+
+    # Queued orders for next market open
+    pending = snap.get("pending_orders", [])
+    if pending:
+        p_lines = []
+        for o in pending[:12]:
+            sym = o["symbol"].replace(".NS", "")
+            verdict = o.get("alloc_verdict", "APPROVE")
+            if o["action"] == "BUY":
+                stop_s = f" | stop ₹{o['stop_ref']:.0f}" if o.get("stop_ref") else ""
+                p_lines.append(f"`BUY ` **{sym}** {_inr(o.get('budget'))} (~{o.get('est_qty', 0)} sh){stop_s} [{verdict}]")
+            else:
+                p_lines.append(f"`{o['action']:<4}` **{sym}** x{o.get('qty', 0)} | {o.get('reason', '')}")
+        pending_txt = _clip("\n".join(p_lines))
+    else:
+        pending_txt = "None queued."
+
+    # Benchmark comparison lines
+    b_lines = []
+    for b in snap.get("benchmarks", []):
+        etf = b["symbol"].replace(".NS", "")
+        diff = ret_pct - float(b.get("return_pct", 0.0))
+        b_lines.append(f"**{etf}**: {_pct(b.get('return_pct'))} (bot {_pct(diff)})")
+    bench_txt = _clip("\n".join(b_lines) if b_lines else "No benchmark data yet.")
+
+    # Holdings snapshot (top 10 by weight)
+    holdings = snap.get("holdings", [])
+    if holdings:
+        h_lines = [
+            f"**{h['symbol'].replace('.NS', '')}** {_pct(h['unrealized_pnl_pct'])} ({h['weight_pct']:.1f}% | stop ₹{h['effective_stop']:.0f})"
+            for h in holdings[:10]
+        ]
+        if len(holdings) > 10:
+            h_lines.append(f"*… +{len(holdings) - 10} more open position(s)*")
+        holdings_txt = _clip("\n".join(h_lines))
+    else:
+        holdings_txt = "100% cash (no open positions)."
+
+    nifty_c = snap.get("last_nifty_close")
+    nifty_s = snap.get("last_nifty_sma_200")
+    above = snap.get("last_market_above_200")
+    regime_txt = (
+        f"Nifty 50: `{nifty_c}` vs SMA200 `{nifty_s}` (**{'ABOVE' if above else 'BELOW'}**)"
+        if nifty_c is not None and nifty_s is not None
+        else "Nifty 50: unavailable"
+    )
+
+    embed = {
+        "title": f"Paper Bot Daily Update — {as_of}",
+        "description": (
+            f"Scanned **{snap.get('last_universe_size', 0)}** stocks "
+            f"(**{snap.get('last_screen_passed', 0)}** passed screen)\n{regime_txt}"
+        ),
+        "color": color,
+        "fields": [
+            {
+                "name": "Equity / Return",
+                "value": (
+                    f"**{_inr(snap.get('equity'))}** ({_pct(ret_pct)})\n"
+                    f"After-tax: {_inr(snap.get('after_tax_equity'))} ({_pct(snap.get('after_tax_return_pct'))})"
+                ),
+                "inline": True,
+            },
+            {
+                "name": "Cash / Deployed",
+                "value": (
+                    f"{_inr(snap.get('cash'))}\n"
+                    f"{float(snap.get('deployed_pct', 0.0)):.1f}% invested ({len(holdings)}/{snap.get('config', {}).get('max_slots', 20)} slots)"
+                ),
+                "inline": True,
+            },
+            {
+                "name": "P&L / Costs",
+                "value": (
+                    f"R: {_inr(snap.get('realized_pnl'))} | U: {_inr(snap.get('unrealized_pnl'))}\n"
+                    f"Tax: {_inr(snap.get('est_tax_total'))} | Costs: {_inr(snap.get('total_costs'))}"
+                ),
+                "inline": False,
+            },
+            {"name": f"Filled Today ({len(today_trades)})", "value": filled_txt, "inline": False},
+            {"name": f"Queued for Next Open ({len(pending)})", "value": pending_txt, "inline": False},
+            {"name": f"Open Holdings ({len(holdings)})", "value": holdings_txt, "inline": False},
+            {"name": "vs 5 Benchmark ETFs", "value": bench_txt, "inline": False},
+        ],
+        "footer": {"text": "stock-finder-trader • Scheduled Mon-Fri 5:30 PM IST"},
+    }
+
+    payload = json.dumps({"username": "Paper Bot", "embeds": [embed]}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "stock-finder-trader/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return 200 <= getattr(resp, "status", 200) < 300
+    except Exception as exc:
+        print(f"[warn] Discord notification failed: {exc}")
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Daily Rs 10L Paper-Trading Bot (Total Market 751).")
     parser.add_argument("--init", action="store_true", help="Initialize ledger (does not overwrite unless --reset)")
     parser.add_argument("--reset", action="store_true", help="Reset paper bot ledger to Rs 10L cash")
     parser.add_argument("--run", action="store_true", help="Execute daily post-close cycle")
+    parser.add_argument("--test-discord", action="store_true", help="Send the latest snapshot to DISCORD_WEBHOOK_URL")
     parser.add_argument("--with-gemini", action="store_true", help="Enable Gemini Rs 50k/25k/0 veto gate on new BUY orders")
     parser.add_argument("--no-refresh-universe", action="store_true", help="Skip weekly NSE CSV check")
     parser.add_argument("--capital", type=float, default=1_000_000.0)
@@ -1310,7 +1463,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         for b in snap["benchmarks"]:
             print(f"  Benchmark {b['symbol']:<14} Rs {b['value']:>12,.0f} ({b['return_pct']:+.2f}%)")
-    if not (args.init or args.reset or args.run):
+        if send_discord_notification(snap):
+            print("Sent Discord notification.")
+    if args.test_discord:
+        snap = load_bot_snapshot()
+        ok = send_discord_notification(snap)
+        print("Sent test Discord notification." if ok else "Discord notification skipped or failed (check DISCORD_WEBHOOK_URL).")
+    if not (args.init or args.reset or args.run or args.test_discord):
         snap = load_bot_snapshot()
         print(snap["last_run_summary"])
     return 0

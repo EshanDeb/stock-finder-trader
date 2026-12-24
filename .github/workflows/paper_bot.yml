@@ -47,6 +47,7 @@ jobs:
       - name: Run daily Paper Bot cycle
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: |
           EXTRA=""
           if [ "${{ github.event.inputs.with_gemini }}" = "true" ]; then
