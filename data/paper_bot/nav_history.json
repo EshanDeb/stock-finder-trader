@@ -1,0 +1,17 @@
+[
+  {
+    "date": "2026-12-24",
+    "bot_equity": 1000000.0,
+    "bot_cash": 1000000.0,
+    "bot_invested": 0,
+    "bot_ret_pct": 0.0,
+    "bot_open_count": 0,
+    "benchmarks": {
+      "MOM30IETF.NS": 1000000.0,
+      "NIFTYBEES.NS": 1000000.0,
+      "JUNIORBEES.NS": 1000000.0,
+      "MIDSMALL.NS": 1000000.0,
+      "ALPHAETF.NS": 1000000.0
+    }
+  }
+]

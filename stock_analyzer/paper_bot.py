@@ -1,0 +1,1320 @@
+"""Autonomous daily Rs 10L Paper-Trading Bot (Total Market 751 + local screen + 5 ETF benchmarks).
+
+Architecture:
+- Persistent tiny JSON state in `data/paper_bot/` (state.json, nav_history.json, trades.json).
+- Runs identically on a local machine or in a free GitHub Actions weekday cron.
+- Streams one stock DataFrame at a time so peak RAM stays well below 512 MB free-tier limits.
+- Strictly causal: signals evaluated on day t close are queued as pending orders and filled at day t+1 open.
+- Sizing: Rs 50,000 normal (APPROVE), Rs 25,000 reduced (REDUCE_SIZE), Rs 0 veto (VETO).
+- Hard exits sell 100% (initial 4 ATR stop, 8 ATR trail, close < SMA200, monthly rank > 40).
+- Winner cap trim cuts any position > 10% of equity back to 7%.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+import pandas as pd
+
+from .config import Config
+from .data import ROOT_DIR, _cache_paths, attach_benchmark, fetch_ohlcv, normalize_symbol
+from .portfolio_backtest import _prep_stock_frame
+from .universe import TOTALMARKET_PATH, fetch_totalmarket_symbols, is_universe_stale, load_universe
+from .veto import evaluate_candidate
+
+PAPER_BOT_DIR = ROOT_DIR / "data" / "paper_bot"
+
+BENCHMARK_ETFS: tuple[str, ...] = (
+    "MOM30IETF.NS",
+    "NIFTYBEES.NS",
+    "JUNIORBEES.NS",
+    "MIDSMALL.NS",
+    "ALPHAETF.NS",
+)
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "universe": "totalmarket",
+    "years": 2.0,
+    "initial_capital": 1_000_000.0,
+    "slot_size": 50_000.0,
+    "half_slot_size": 25_000.0,
+    "max_slots": 20,
+    "max_deployed_pct": 1.0,
+    "max_new_buys_per_day": 5,
+    "exit_rank": 40,
+    "min_avg_value_cr": 10.0,
+    "near_high_pct": 0.80,
+    "init_atr_mult": 4.0,
+    "trail_atr_mult": 8.0,
+    "trim_above_pct": 0.10,
+    "trim_to_pct": 0.07,
+    "slippage": 0.001,
+    "commission": 0.0015,
+    "stcg_tax_rate": 0.20,
+    "ltcg_tax_rate": 0.125,
+    "benchmarks": list(BENCHMARK_ETFS),
+    "strategy": "momentum_12m_local_tm750",
+}
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _estimate_net_tax(trades: list[dict[str, Any]], stcg_rate: float = 0.20, ltcg_rate: float = 0.125) -> float:
+    """Compute Indian capital-gains tax with proper loss offsetting (net gains only)."""
+    net_stcg = 0.0
+    net_ltcg = 0.0
+    for t in trades:
+        if t.get("action") not in ("SELL", "TRIM"):
+            continue
+        pnl = float(t.get("pnl", 0.0))
+        if int(t.get("hold_days", 0)) >= 365:
+            net_ltcg += pnl
+        else:
+            net_stcg += pnl
+    return max(0.0, net_stcg) * stcg_rate + max(0.0, net_ltcg) * ltcg_rate
+
+
+def _paths(base_dir: Path = PAPER_BOT_DIR) -> tuple[Path, Path, Path]:
+    return (
+        base_dir / "state.json",
+        base_dir / "nav_history.json",
+        base_dir / "trades.json",
+    )
+
+
+def init_state(
+    base_dir: Path = PAPER_BOT_DIR,
+    initial_capital: float = 1_000_000.0,
+    slot_size: float = 50_000.0,
+    max_slots: int = 20,
+    max_deployed_pct: float = 1.0,
+    reset: bool = False,
+) -> dict[str, Any]:
+    state_path, nav_path, trades_path = _paths(base_dir)
+    if state_path.exists() and not reset:
+        return _read_json(state_path, {})
+
+    cfg = dict(DEFAULT_CONFIG)
+    cfg["initial_capital"] = float(initial_capital)
+    cfg["slot_size"] = float(slot_size)
+    cfg["half_slot_size"] = float(slot_size) * 0.5
+    cfg["max_slots"] = int(max_slots)
+    cfg["max_deployed_pct"] = float(max_deployed_pct)
+
+    state: dict[str, Any] = {
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "config": cfg,
+        "cash": float(initial_capital),
+        "realized_pnl": 0.0,
+        "est_tax_total": 0.0,
+        "total_costs": 0.0,
+        "last_run_date": None,
+        "last_run_at": None,
+        "last_universe_size": 0,
+        "last_screen_passed": 0,
+        "last_universe_source": None,
+        "last_market_above_200": None,
+        "last_nifty_close": None,
+        "last_nifty_sma_200": None,
+        "holdings": {},
+        "pending_orders": [],
+        "benchmark_units": {},
+        "last_screen_top": [],
+        "last_veto_checks": [],
+        "last_run_summary": "Initialized with Rs 10,00,000 paper cash. Run daily job after NSE close to start.",
+    }
+    _atomic_write_json(state_path, state)
+    _atomic_write_json(nav_path, [])
+    _atomic_write_json(trades_path, [])
+    return state
+
+
+def load_bot_snapshot(base_dir: Path = PAPER_BOT_DIR, remote_state: Optional[tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]] = None) -> dict[str, Any]:
+    """Return combined UI-friendly snapshot of state, nav history, and trades."""
+    if remote_state is not None:
+        state, nav_history, trades = remote_state
+    else:
+        state_path, nav_path, trades_path = _paths(base_dir)
+        if not state_path.exists():
+            state = init_state(base_dir=base_dir)
+        else:
+            state = _read_json(state_path, {})
+        nav_history = _read_json(nav_path, [])
+        trades = _read_json(trades_path, [])
+
+    cfg = state.get("config", DEFAULT_CONFIG)
+    init_cap = float(cfg.get("initial_capital", 1_000_000.0))
+    holdings_dict = state.get("holdings", {})
+    invested = sum(float(h.get("qty", 0)) * float(h.get("last_close", h.get("avg_cost", 0))) for h in holdings_dict.values())
+    cash = float(state.get("cash", init_cap))
+    equity = cash + invested
+    unrealized = sum(
+        (float(h.get("last_close", h.get("avg_cost", 0))) - float(h.get("avg_cost", 0))) * float(h.get("qty", 0))
+        for h in holdings_dict.values()
+    )
+    ret_pct = ((equity / init_cap) - 1.0) * 100.0 if init_cap > 0 else 0.0
+    deployed_pct = (invested / equity * 100.0) if equity > 0 else 0.0
+
+    # Benchmark summary table
+    bench_summary: list[dict[str, Any]] = []
+    bu = state.get("benchmark_units", {})
+    for sym in cfg.get("benchmarks", list(BENCHMARK_ETFS)):
+        rec = bu.get(sym)
+        if rec and rec.get("units"):
+            val = float(rec["units"]) * float(rec.get("last_price", rec.get("start_price", 0)))
+            b_ret = ((val / init_cap) - 1.0) * 100.0 if init_cap > 0 else 0.0
+            bench_summary.append(
+                {
+                    "symbol": sym,
+                    "start_price": round(float(rec.get("start_price", 0)), 2),
+                    "last_price": round(float(rec.get("last_price", 0)), 2),
+                    "value": round(val, 2),
+                    "return_pct": round(b_ret, 2),
+                }
+            )
+        else:
+            bench_summary.append({"symbol": sym, "start_price": None, "last_price": None, "value": round(init_cap, 2), "return_pct": 0.0})
+
+    # Enriched holdings list
+    holdings_list = []
+    for sym, h in holdings_dict.items():
+        qty = int(h["qty"])
+        last_c = float(h.get("last_close", h["avg_cost"]))
+        avg_c = float(h["avg_cost"])
+        mv = qty * last_c
+        unr = (last_c - avg_c) * qty
+        unr_pct = ((last_c / avg_c) - 1.0) * 100.0 if avg_c > 0 else 0.0
+        holdings_list.append(
+            {
+                "symbol": sym,
+                "qty": qty,
+                "avg_cost": round(avg_c, 2),
+                "last_close": round(last_c, 2),
+                "market_value": round(mv, 2),
+                "weight_pct": round((mv / equity * 100.0) if equity > 0 else 0.0, 2),
+                "unrealized_pnl": round(unr, 2),
+                "unrealized_pnl_pct": round(unr_pct, 2),
+                "entry_date": h.get("entry_date"),
+                "initial_stop": round(float(h.get("initial_stop", 0)), 2),
+                "trail_stop": round(float(h.get("trail_stop", 0)), 2),
+                "effective_stop": round(max(float(h.get("initial_stop", 0)), float(h.get("trail_stop", 0))), 2),
+                "rank": h.get("last_rank"),
+                "alloc_verdict": h.get("alloc_verdict", "APPROVE"),
+            }
+        )
+    holdings_list.sort(key=lambda r: r["market_value"], reverse=True)
+
+    return {
+        "config": cfg,
+        "last_run_date": state.get("last_run_date"),
+        "last_run_at": state.get("last_run_at"),
+        "last_run_summary": state.get("last_run_summary"),
+        "last_universe_size": state.get("last_universe_size", 0),
+        "last_universe_source": state.get("last_universe_source"),
+        "last_screen_passed": state.get("last_screen_passed", 0),
+        "last_market_above_200": state.get("last_market_above_200"),
+        "last_nifty_close": state.get("last_nifty_close"),
+        "last_nifty_sma_200": state.get("last_nifty_sma_200"),
+        "equity": round(equity, 2),
+        "cash": round(cash, 2),
+        "invested": round(invested, 2),
+        "deployed_pct": round(deployed_pct, 1),
+        "total_return_pct": round(ret_pct, 2),
+        "realized_pnl": round(float(state.get("realized_pnl", 0.0)), 2),
+        "unrealized_pnl": round(unrealized, 2),
+        "est_tax_total": round(float(state.get("est_tax_total", 0.0)), 2),
+        "total_costs": round(float(state.get("total_costs", 0.0)), 2),
+        "after_tax_equity": round(equity - float(state.get("est_tax_total", 0.0)), 2),
+        "after_tax_return_pct": round(((equity - float(state.get("est_tax_total", 0.0))) / init_cap - 1.0) * 100.0, 2) if init_cap > 0 else 0.0,
+        "holdings": holdings_list,
+        "pending_orders": state.get("pending_orders", []),
+        "benchmarks": bench_summary,
+        "nav_history": nav_history,
+        "trades": list(reversed(trades[-200:])),
+        "last_screen_top": state.get("last_screen_top", []),
+        "last_veto_checks": state.get("last_veto_checks", []),
+    }
+
+
+def fetch_github_snapshot(env_path: Path | None = None) -> dict[str, Any]:
+    """Fetch Paper Bot ledger JSON directly from GitHub raw URL (no git pull needed).
+
+    Reads PAPER_BOT_GITHUB_REPO (owner/repo), optional PAPER_BOT_GITHUB_BRANCH (default 'main'),
+    and optional GITHUB_TOKEN (for private repos) from project .env.
+    Falls back cleanly to local disk if unconfigured or unreachable.
+    """
+    import urllib.request
+    from .llm import _read_project_env
+
+    vals = _read_project_env(env_path)
+    repo = vals.get("PAPER_BOT_GITHUB_REPO", "").strip().strip("/")
+    branch = vals.get("PAPER_BOT_GITHUB_BRANCH", "").strip() or "main"
+    token = vals.get("GITHUB_TOKEN", "").strip()
+
+    if not repo:
+        snap = load_bot_snapshot()
+        snap["sync_source"] = "local"
+        snap["sync_note"] = "Local disk (set PAPER_BOT_GITHUB_REPO in .env to auto-fetch from GitHub)"
+        return snap
+
+    base_url = f"https://raw.githubusercontent.com/{repo}/{branch}/data/paper_bot"
+    headers = {"Cache-Control": "no-cache", "User-Agent": "stock-analyzer-paper-bot"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    def _get(filename: str) -> Any:
+        req = urllib.request.Request(f"{base_url}/{filename}", headers=headers)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        state = _get("state.json")
+        nav_history = _get("nav_history.json")
+        trades = _get("trades.json")
+        snap = load_bot_snapshot(remote_state=(state, nav_history, trades))
+        snap["sync_source"] = f"github:{repo}@{branch}"
+        snap["sync_note"] = f"Synced live from {repo} ({branch})"
+        return snap
+    except Exception as exc:
+        snap = load_bot_snapshot()
+        snap["sync_source"] = "local_fallback"
+        snap["sync_note"] = f"GitHub fetch failed ({exc}); showing local copy."
+        return snap
+
+
+def _compute_stock_snapshot(df: pd.DataFrame, bench_df: Optional[pd.DataFrame], sym: str, years: float) -> Optional[dict[str, Any]]:
+    if df is None or len(df) < 260:
+        return None
+    work = df.sort_index()
+    if bench_df is not None and "bench_close" not in work.columns:
+        work = attach_benchmark(work, "^NSEI", years=years, bench_df=bench_df)
+    p = _prep_stock_frame(work)
+    last_idx = p.index[-1]
+    last_date = last_idx.date().isoformat() if isinstance(last_idx, pd.Timestamp) else str(last_idx)
+
+    # Strictly causal lower-circuit lock flag in last 10 sessions (O=H=L=C & down >= 4.5%)
+    prev_c = p["close"].shift(1)
+    ret1 = p["close"] / prev_c - 1.0
+    span = (p["high"] - p["low"]).abs()
+    is_lc = (span <= 1e-6 * p["close"]) & (ret1 <= -0.045)
+    lc_10d = bool(is_lc.tail(10).any())
+    lc_today = bool(is_lc.iloc[-1])
+
+    # 20-day average traded value in Rs Crores
+    traded_val = p["close"] * p["volume"]
+    avg_val_20_cr = float(traded_val.tail(20).mean() / 1e7) if len(traded_val) >= 20 else 0.0
+
+    def _lv(col: str) -> Optional[float]:
+        if col not in p.columns:
+            return None
+        v = p[col].iloc[-1]
+        if pd.isna(v) or not np.isfinite(float(v)):
+            return None
+        return float(v)
+
+    close = _lv("close")
+    open_px = _lv("open")
+    if close is None or close <= 0:
+        return None
+
+    return {
+        "symbol": sym,
+        "date": last_date,
+        "open": open_px,
+        "close": close,
+        "sma_200": _lv("sma_200"),
+        "atr_20": _lv("atr_20"),
+        "ret_126": _lv("ret_126"),
+        "ret_252": _lv("ret_252"),
+        "rs_252": _lv("rs_252"),
+        "high_252": _lv("high_252"),
+        "avg_val_20_cr": avg_val_20_cr,
+        "lc_10d": lc_10d,
+        "lc_today": lc_today,
+    }
+
+
+def _passes_local_screen(snap: dict[str, Any], cfg: dict[str, Any]) -> bool:
+    """Local equivalent of finalized All-NSE Liquid Momentum Chartink screen + no_lc_10d."""
+    c = snap["close"]
+    s200 = snap["sma_200"]
+    h252 = snap["high_252"]
+    r126 = snap["ret_126"]
+    r252 = snap["ret_252"]
+    rs252 = snap["rs_252"]
+    if None in (c, s200, h252, r126, r252, rs252):
+        return False
+    if snap["avg_val_20_cr"] < float(cfg.get("min_avg_value_cr", 10.0)):
+        return False
+    if snap["lc_10d"]:
+        return False
+    if c <= float(s200):
+        return False
+    if c < float(cfg.get("near_high_pct", 0.80)) * float(h252):
+        return False
+    if float(r126) <= 0.0 or float(r252) <= 0.0 or float(rs252) <= 0.0:
+        return False
+    return True
+
+
+def _fetch_one_streamed(
+    sym: str,
+    years: float,
+    price_frames: Optional[dict[str, pd.DataFrame]],
+    net_counter: list[int],
+    batch_size: int = 10,
+    batch_sleep: float = 1.5,
+) -> Optional[pd.DataFrame]:
+    if price_frames is not None:
+        return price_frames.get(sym)
+    _, _, meta_path = _cache_paths(sym)
+    mtime_before = meta_path.stat().st_mtime if meta_path.exists() else None
+    try:
+        df = fetch_ohlcv(sym, years=years)
+    except Exception:
+        return None
+    mtime_after = meta_path.stat().st_mtime if meta_path.exists() else None
+    if mtime_after is not None and mtime_after != mtime_before:
+        net_counter[0] += 1
+        if batch_size > 0 and batch_sleep > 0 and net_counter[0] % batch_size == 0:
+            time.sleep(batch_sleep)
+    return df
+
+
+def run_daily(
+    base_dir: Path = PAPER_BOT_DIR,
+    with_gemini: bool = False,
+    refresh_universe: bool = True,
+    price_frames: Optional[dict[str, pd.DataFrame]] = None,
+    bench_frames: Optional[dict[str, pd.DataFrame]] = None,
+    nifty_df: Optional[pd.DataFrame] = None,
+    veto_fn=None,
+    as_of_override: Optional[str] = None,
+    batch_sleep: float = 1.5,
+) -> dict[str, Any]:
+    """Execute one idempotent post-close daily cycle for the Rs 10L Paper Bot."""
+    state_path, nav_path, trades_path = _paths(base_dir)
+    state = init_state(base_dir=base_dir) if not state_path.exists() else _read_json(state_path, {})
+    nav_history: list[dict[str, Any]] = _read_json(nav_path, [])
+    trades: list[dict[str, Any]] = _read_json(trades_path, [])
+    cfg = state["config"]
+    years = float(cfg.get("years", 2.0))
+    init_cap = float(cfg.get("initial_capital", 1_000_000.0))
+    slippage = float(cfg.get("slippage", 0.001))
+    commission = float(cfg.get("commission", 0.0015))
+    stcg_rate = float(cfg.get("stcg_tax_rate", 0.20))
+    ltcg_rate = float(cfg.get("ltcg_tax_rate", 0.125))
+    slot_size = float(cfg.get("slot_size", 50_000.0))
+    half_slot = float(cfg.get("half_slot_size", 25_000.0))
+    max_slots = int(cfg.get("max_slots", 20))
+    max_deployed_pct = float(cfg.get("max_deployed_pct", 1.0))
+    max_new_buys = int(cfg.get("max_new_buys_per_day", 5))
+    exit_rank = int(cfg.get("exit_rank", 40))
+    trim_above_pct = float(cfg.get("trim_above_pct", 0.10))
+    trim_to_pct = float(cfg.get("trim_to_pct", 0.07))
+    init_atr_mult = float(cfg.get("init_atr_mult", 4.0))
+    trail_atr_mult = float(cfg.get("trail_atr_mult", 8.0))
+
+    # 1. Refresh universe weekly (only when live)
+    if price_frames is not None:
+        universe_syms = list(price_frames.keys())
+        universe_source = "injected"
+    else:
+        if refresh_universe and cfg.get("universe") == "totalmarket" and is_universe_stale(TOTALMARKET_PATH, 7.0):
+            try:
+                fetch_totalmarket_symbols(TOTALMARKET_PATH)
+            except Exception:
+                pass
+        universe_syms, universe_source = load_universe(cfg.get("universe", "totalmarket"))
+
+    # Always include current holdings & pending orders so exits never miss
+    must_have = set(state.get("holdings", {}).keys()) | {o["symbol"] for o in state.get("pending_orders", [])}
+    scan_syms = list(dict.fromkeys(list(universe_syms) + sorted(must_have)))
+
+    # 2. Load benchmark Nifty 50 once
+    net_counter = [0]
+    if nifty_df is None and price_frames is None:
+        try:
+            nifty_df = fetch_ohlcv("^NSEI", years=years)
+        except Exception:
+            nifty_df = None
+    nifty_close = None
+    nifty_sma_200 = None
+    mkt_above_200 = None
+    if nifty_df is not None and not nifty_df.empty:
+        nc = nifty_df["close"].dropna()
+        if not nc.empty:
+            nifty_close = round(float(nc.iloc[-1]), 2)
+        if len(nc) >= 200:
+            nifty_sma_200 = round(float(nc.rolling(200).mean().iloc[-1]), 2)
+            mkt_above_200 = bool(nifty_close > nifty_sma_200)
+
+    # 3. Stream all stocks one-by-one (<50 MB RAM!)
+    snaps: dict[str, dict[str, Any]] = {}
+    max_date = ""
+    for sym in scan_syms:
+        df = _fetch_one_streamed(sym, years, price_frames, net_counter, batch_sleep=batch_sleep)
+        if df is None or df.empty:
+            continue
+        snap = _compute_stock_snapshot(df, nifty_df, sym, years)
+        if snap is not None:
+            snaps[sym] = snap
+            if snap["date"] > max_date:
+                max_date = snap["date"]
+
+    as_of = as_of_override or (
+        nifty_df.index[-1].date().isoformat() if (nifty_df is not None and not nifty_df.empty and isinstance(nifty_df.index[-1], pd.Timestamp)) else max_date
+    )
+    if not as_of:
+        raise RuntimeError("No valid market data available to run Paper Bot.")
+
+    # 4. Execute pending orders queued on an earlier trading day at today's real open
+    holdings: dict[str, dict[str, Any]] = state.get("holdings", {})
+    cash = float(state.get("cash", init_cap))
+    realized_pnl = float(state.get("realized_pnl", 0.0))
+    est_tax_total = float(state.get("est_tax_total", 0.0))
+    total_costs = float(state.get("total_costs", 0.0))
+
+    remaining_pending: list[dict[str, Any]] = []
+    filled_today: list[str] = []
+    for order in state.get("pending_orders", []):
+        if order.get("signal_date", "") >= as_of:
+            remaining_pending.append(order)
+            continue
+        sym = order["symbol"]
+        snap = snaps.get(sym)
+        if snap is None or snap.get("open") is None or snap["open"] <= 0:
+            remaining_pending.append(order)
+            continue
+        op = float(snap["open"])
+        act = order["action"]
+
+        if act == "SELL" and sym in holdings:
+            h = holdings.pop(sym)
+            qty = int(h["qty"])
+            fill_p = op * (1.0 - slippage)
+            gross = qty * fill_p
+            fee = gross * commission
+            net = gross - fee
+            slip_cost = qty * op * slippage
+            pnl = net - float(h["cost"])
+            hold_days = max(0, (pd.Timestamp(as_of) - pd.Timestamp(h["entry_date"])).days) if h.get("entry_date") else 0
+            tax_rate = ltcg_rate if hold_days >= 365 else stcg_rate
+            tax = max(0.0, pnl) * tax_rate
+            cash += net
+            realized_pnl += pnl
+            est_tax_total += tax
+            total_costs += fee + slip_cost
+            trades.append(
+                {
+                    "date": as_of,
+                    "action": "SELL",
+                    "symbol": sym,
+                    "qty": qty,
+                    "price": round(fill_p, 2),
+                    "gross": round(gross, 2),
+                    "costs": round(fee + slip_cost, 2),
+                    "net": round(net, 2),
+                    "pnl": round(pnl, 2),
+                    "pnl_pct": round((pnl / float(h["cost"]) * 100.0) if h["cost"] else 0.0, 2),
+                    "hold_days": hold_days,
+                    "reason": order.get("reason", "exit"),
+                    "verdict": h.get("alloc_verdict", "APPROVE"),
+                    "est_tax": round(tax, 2),
+                }
+            )
+            filled_today.append(f"SELL {sym} x{qty}")
+
+        elif act == "TRIM" and sym in holdings:
+            h = holdings[sym]
+            fill_p = op * (1.0 - slippage)
+            qty_trim = min(int(order.get("qty", 0)), int(h["qty"]) - 1)
+            if qty_trim >= 1:
+                gross = qty_trim * fill_p
+                fee = gross * commission
+                net = gross - fee
+                slip_cost = qty_trim * op * slippage
+                frac = qty_trim / int(h["qty"])
+                cost_slice = float(h["cost"]) * frac
+                pnl = net - cost_slice
+                hold_days = max(0, (pd.Timestamp(as_of) - pd.Timestamp(h["entry_date"])).days) if h.get("entry_date") else 0
+                tax = max(0.0, pnl) * (ltcg_rate if hold_days >= 365 else stcg_rate)
+                h["qty"] = int(h["qty"]) - qty_trim
+                h["cost"] = float(h["cost"]) - cost_slice
+                cash += net
+                realized_pnl += pnl
+                est_tax_total += tax
+                total_costs += fee + slip_cost
+                trades.append(
+                    {
+                        "date": as_of,
+                        "action": "TRIM",
+                        "symbol": sym,
+                        "qty": qty_trim,
+                        "price": round(fill_p, 2),
+                        "gross": round(gross, 2),
+                        "costs": round(fee + slip_cost, 2),
+                        "net": round(net, 2),
+                        "pnl": round(pnl, 2),
+                        "pnl_pct": round((pnl / cost_slice * 100.0) if cost_slice else 0.0, 2),
+                        "hold_days": hold_days,
+                        "reason": order.get("reason", "cap_trim"),
+                        "verdict": h.get("alloc_verdict", "APPROVE"),
+                        "est_tax": round(tax, 2),
+                    }
+                )
+                filled_today.append(f"TRIM {sym} x{qty_trim}")
+
+        elif act == "BUY" and sym not in holdings:
+            if snap.get("lc_today"):
+                continue  # skip filling into a locked lower circuit
+            budget = min(float(order.get("budget", slot_size)), cash)
+            fill_p = op * (1.0 + slippage)
+            qty = int(budget / (fill_p * (1.0 + commission)))
+            if qty < 1:
+                continue
+            gross = qty * fill_p
+            fee = gross * commission
+            cost = gross + fee
+            slip_cost = qty * op * slippage
+            if cost > cash + 1e-6:
+                continue
+            cash -= cost
+            total_costs += fee + slip_cost
+            av = snap.get("atr_20")
+            init_stop = max(0.01, fill_p - init_atr_mult * float(av)) if av is not None else fill_p * 0.85
+            holdings[sym] = {
+                "qty": qty,
+                "avg_cost": cost / qty,
+                "cost": cost,
+                "entry_date": as_of,
+                "highest_close": fill_p,
+                "initial_stop": init_stop,
+                "trail_stop": init_stop,
+                "last_close": float(snap["close"]),
+                "alloc_verdict": order.get("alloc_verdict", "APPROVE"),
+                "last_rank": order.get("rank"),
+            }
+            trades.append(
+                {
+                    "date": as_of,
+                    "action": "BUY",
+                    "symbol": sym,
+                    "qty": qty,
+                    "price": round(fill_p, 2),
+                    "gross": round(gross, 2),
+                    "costs": round(fee + slip_cost, 2),
+                    "net": round(-cost, 2),
+                    "pnl": 0.0,
+                    "pnl_pct": 0.0,
+                    "hold_days": 0,
+                    "reason": order.get("reason", "momentum_12m"),
+                    "verdict": order.get("alloc_verdict", "APPROVE"),
+                    "est_tax": 0.0,
+                }
+            )
+            filled_today.append(f"BUY {sym} x{qty}")
+
+    # 5. Rank eligible universe by 12M return (for exit_rank & buy selection)
+    scores = {s: float(sn["ret_252"]) for s, sn in snaps.items() if sn.get("ret_252") is not None}
+    ranked = sorted(scores.keys(), key=lambda s: scores[s], reverse=True)
+    rank_map = {s: i + 1 for i, s in enumerate(ranked)}
+
+    # 6. Mark holdings & ratchet monotonic trailing stops
+    for sym, h in holdings.items():
+        snap = snaps.get(sym)
+        if snap is None:
+            continue
+        c = float(snap["close"])
+        h["last_close"] = c
+        h["last_rank"] = rank_map.get(sym)
+        if c > float(h.get("highest_close", c)):
+            h["highest_close"] = c
+        av = snap.get("atr_20")
+        if av is not None:
+            cand_trail = float(h["highest_close"]) - trail_atr_mult * float(av)
+            if cand_trail > float(h.get("trail_stop", 0.0)):
+                h["trail_stop"] = cand_trail
+
+    invested = sum(int(h["qty"]) * float(h.get("last_close", h["avg_cost"])) for h in holdings.values())
+    total_equity = cash + invested
+
+    # 7. Queue next-day exits & trims (evaluated at today's close)
+    is_month_rebal = (
+        state.get("last_run_date") is None
+        or str(as_of)[:7] != str(state.get("last_run_date"))[:7]
+    )
+    new_pending = list(remaining_pending)
+    queued_syms = {o["symbol"] for o in new_pending}
+    exited_today_syms: set[str] = set()
+
+    for sym, h in holdings.items():
+        if sym in queued_syms:
+            continue
+        snap = snaps.get(sym)
+        if snap is None:
+            continue
+        c = float(snap["close"])
+        rk = rank_map.get(sym, 10_000)
+        reason = None
+        if c < float(h.get("initial_stop", 0.0)):
+            reason = "initial_stop"
+        elif c < float(h.get("trail_stop", 0.0)):
+            reason = "chandelier_trail"
+        elif snap.get("sma_200") is not None and c < float(snap["sma_200"]):
+            reason = "below_sma200"
+        elif is_month_rebal and rk > exit_rank:
+            reason = f"rank_exit (#{rk} > {exit_rank})"
+
+        if reason:
+            new_pending.append(
+                {
+                    "action": "SELL",
+                    "symbol": sym,
+                    "signal_date": as_of,
+                    "qty": int(h["qty"]),
+                    "est_price": round(c, 2),
+                    "reason": reason,
+                    "rank": rk if rk < 10_000 else None,
+                    "alloc_verdict": h.get("alloc_verdict", "APPROVE"),
+                }
+            )
+            queued_syms.add(sym)
+            exited_today_syms.add(sym)
+        elif total_equity > 0 and (int(h["qty"]) * c) > trim_above_pct * total_equity:
+            excess = (int(h["qty"]) * c) - (trim_to_pct * total_equity)
+            qty_trim = int(excess / c) if c > 0 else 0
+            if 1 <= qty_trim < int(h["qty"]):
+                new_pending.append(
+                    {
+                        "action": "TRIM",
+                        "symbol": sym,
+                        "signal_date": as_of,
+                        "qty": qty_trim,
+                        "est_price": round(c, 2),
+                        "reason": f"cap_trim >{trim_above_pct * 100:.0f}% -> {trim_to_pct * 100:.0f}%",
+                        "rank": rk if rk < 10_000 else None,
+                        "alloc_verdict": h.get("alloc_verdict", "APPROVE"),
+                    }
+                )
+                queued_syms.add(sym)
+
+    # 8. Queue next-day BUY orders from local screen (respecting cash, max_deployed_pct & max_slots)
+    passing_ranked = [s for s in ranked if _passes_local_screen(snaps[s], cfg)]
+    pending_buy_budget = sum(float(o.get("budget", 0)) for o in new_pending if o["action"] == "BUY")
+    deployable_cap = max(0.0, total_equity * max_deployed_pct - invested - pending_buy_budget)
+    avail_cash = min(cash - pending_buy_budget, deployable_cap)
+    active_slots = len([s for s in holdings if s not in exited_today_syms]) + len(
+        [o for o in new_pending if o["action"] == "BUY"]
+    )
+    free_slots = max(0, max_slots - active_slots)
+
+    veto_checks: list[dict[str, Any]] = []
+    buys_queued = 0
+    eval_fn = veto_fn or evaluate_candidate
+
+    for sym in passing_ranked:
+        if free_slots <= 0 or buys_queued >= max_new_buys or avail_cash < half_slot:
+            break
+        if sym in holdings or sym in queued_syms:
+            continue
+        sn = snaps[sym]
+        c = float(sn["close"])
+        av = sn.get("atr_20")
+        stop_ref = max(0.01, c - init_atr_mult * float(av)) if av is not None else c * 0.85
+        stop_risk_pct = ((c - stop_ref) / c) * 100.0 if c > 0 else None
+        pct_from_high = ((c / float(sn["high_252"])) - 1.0) * 100.0 if sn.get("high_252") else None
+
+        verdict = "APPROVE"
+        mult = 1.0
+        veto_note = ""
+        if with_gemini:
+            v = eval_fn(
+                symbol=sym,
+                close=c,
+                ret_252_pct=(float(sn["ret_252"]) * 100.0) if sn.get("ret_252") is not None else None,
+                rs_252_pct=(float(sn["rs_252"]) * 100.0) if sn.get("rs_252") is not None else None,
+                pct_from_high=pct_from_high,
+                stop_risk_pct=stop_risk_pct,
+                avg_value_cr=sn.get("avg_val_20_cr"),
+            )
+            veto_checks.append(v)
+            verdict = v.get("verdict", "APPROVE")
+            mult = float(v.get("multiplier", 1.0))
+            veto_note = v.get("summary", "")
+            if verdict == "VETO" or mult <= 0.0:
+                continue
+
+        target_budget = slot_size * mult
+        budget = min(target_budget, avail_cash)
+        if budget < half_slot:
+            continue
+        rk = rank_map.get(sym)
+        reason = f"rank #{rk} (12M {sn['ret_252']*100:.1f}%, RS {sn['rs_252']*100:.1f}%)"
+        if with_gemini and veto_note:
+            reason += f" | Gemini: {verdict}"
+        new_pending.append(
+            {
+                "action": "BUY",
+                "symbol": sym,
+                "signal_date": as_of,
+                "budget": round(budget, 2),
+                "est_price": round(c, 2),
+                "est_qty": int(budget / c) if c > 0 else 0,
+                "stop_ref": round(stop_ref, 2),
+                "reason": reason,
+                "rank": rk,
+                "alloc_verdict": verdict,
+            }
+        )
+        avail_cash -= budget
+        free_slots -= 1
+        buys_queued += 1
+        queued_syms.add(sym)
+
+    # 9. Update all 5 ETF benchmarks (identical Rs 10L lump-sum on first run)
+    bench_units: dict[str, dict[str, float]] = state.get("benchmark_units", {})
+    bench_row: dict[str, float] = {}
+    for etf in cfg.get("benchmarks", list(BENCHMARK_ETFS)):
+        bdf = bench_frames.get(etf) if bench_frames is not None else _fetch_one_streamed(etf, years, None, net_counter, batch_sleep=0.0)
+        if bdf is None or bdf.empty:
+            continue
+        bc = bdf["close"].dropna()
+        if bc.empty:
+            continue
+        px = float(bc.iloc[-1])
+        if etf not in bench_units and px > 0:
+            bench_units[etf] = {"units": init_cap / px, "start_price": px, "last_price": px}
+        else:
+            bench_units[etf]["last_price"] = px
+        bench_row[etf] = round(float(bench_units[etf]["units"]) * px, 2)
+
+    # 10. Append/update today's NAV row (idempotent for same date)
+    bot_ret_pct = ((total_equity / init_cap) - 1.0) * 100.0 if init_cap > 0 else 0.0
+    nav_row = {
+        "date": as_of,
+        "bot_equity": round(total_equity, 2),
+        "bot_cash": round(cash, 2),
+        "bot_invested": round(invested, 2),
+        "bot_ret_pct": round(bot_ret_pct, 2),
+        "bot_open_count": len(holdings),
+        "benchmarks": bench_row,
+    }
+    if nav_history and nav_history[-1].get("date") == as_of:
+        nav_history[-1] = nav_row
+    else:
+        nav_history.append(nav_row)
+
+    # Save top 25 screened candidates for UI visibility
+    screen_top = []
+    for sym in passing_ranked[:25]:
+        sn = snaps[sym]
+        c = float(sn["close"])
+        av = sn.get("atr_20")
+        stop_ref = max(0.01, c - init_atr_mult * float(av)) if av is not None else None
+        pct_from_high = ((c / float(sn["high_252"])) - 1.0) * 100.0 if sn.get("high_252") else None
+        screen_top.append(
+            {
+                "rank": rank_map[sym],
+                "symbol": sym,
+                "close": round(c, 2),
+                "ret_252_pct": round(float(sn["ret_252"]) * 100.0, 1),
+                "rs_252_pct": round(float(sn["rs_252"]) * 100.0, 1),
+                "ret_126_pct": round(float(sn["ret_126"]) * 100.0, 1),
+                "pct_from_high": round(pct_from_high, 1) if pct_from_high is not None else None,
+                "avg_val_20_cr": round(float(sn["avg_val_20_cr"]), 1),
+                "stop_ref": round(stop_ref, 2) if stop_ref is not None else None,
+                "held": sym in holdings,
+            }
+        )
+
+    est_tax_total = _estimate_net_tax(trades, stcg_rate, ltcg_rate)
+    state.update(
+        {
+            "cash": round(cash, 2),
+            "realized_pnl": round(realized_pnl, 2),
+            "est_tax_total": round(est_tax_total, 2),
+            "total_costs": round(total_costs, 2),
+            "last_run_date": as_of,
+            "last_run_at": datetime.now().isoformat(timespec="seconds"),
+            "last_universe_size": len(snaps),
+            "last_universe_source": universe_source,
+            "last_screen_passed": len(passing_ranked),
+            "last_market_above_200": mkt_above_200,
+            "last_nifty_close": nifty_close,
+            "last_nifty_sma_200": nifty_sma_200,
+            "holdings": holdings,
+            "pending_orders": new_pending,
+            "benchmark_units": bench_units,
+            "last_screen_top": screen_top,
+            "last_veto_checks": veto_checks,
+            "last_run_summary": (
+                f"As of {as_of}: scanned {len(snaps)} stocks ({len(passing_ranked)} passed screen) | "
+                f"filled {len(filled_today)} order(s), queued {len(new_pending)} for next open"
+                + (" (Gemini veto ON)" if with_gemini else "")
+            ),
+        }
+    )
+
+    _atomic_write_json(state_path, state)
+    _atomic_write_json(nav_path, nav_history)
+    _atomic_write_json(trades_path, trades)
+    return load_bot_snapshot(base_dir=base_dir)
+
+
+def _load_cached_df(sym: str) -> Optional[pd.DataFrame]:
+    pq, pkl, _ = _cache_paths(sym)
+    if pq.exists():
+        try:
+            return pd.read_parquet(pq)
+        except Exception:
+            pass
+    if pkl.exists():
+        try:
+            return pd.read_pickle(pkl)
+        except Exception:
+            pass
+    return None
+
+
+def replay_paper_bot(
+    months: int = 3,
+    universe: str = "totalmarket",
+    initial_capital: float = 1_000_000.0,
+    slot_size: float = 50_000.0,
+    max_slots: int = 20,
+    max_new_buys_per_day: int = 5,
+    max_deployed_pct: float = 1.0,
+    min_avg_value_cr: float = 10.0,
+    near_high_pct: float = 0.80,
+    exit_rank: int = 40,
+    init_atr_mult: float = 4.0,
+    trail_atr_mult: float = 8.0,
+    trim_above_pct: float = 0.10,
+    trim_to_pct: float = 0.07,
+    slippage: float = 0.001,
+    commission: float = 0.0015,
+    stcg_tax_rate: float = 0.20,
+    ltcg_tax_rate: float = 0.125,
+    sma200_exit_mode: str = "daily",
+    price_frames: Optional[dict[str, pd.DataFrame]] = None,
+    bench_frames: Optional[dict[str, pd.DataFrame]] = None,
+    nifty_df: Optional[pd.DataFrame] = None,
+) -> dict[str, Any]:
+    """Strictly causal historical replay of the exact daily Paper Bot over the cached universe.
+
+    Computes all indicators once into numpy arrays (so day t only ever reads index t, and signals
+    queued at day t close fill at day t+1 open). Runs 751 stocks x 1Y in ~2-4 seconds locally.
+    """
+    if price_frames is not None:
+        raw_syms = list(price_frames.keys())
+        universe_source = "injected"
+    else:
+        raw_syms, universe_source = load_universe(universe)
+    if nifty_df is None and price_frames is None:
+        nifty_df = _load_cached_df("^NSEI")
+
+    prepped: dict[str, pd.DataFrame] = {}
+    for sym in raw_syms:
+        df = price_frames.get(sym) if price_frames is not None else _load_cached_df(sym)
+        if df is None or len(df) < 260:
+            continue
+        work = df.sort_index()
+        if nifty_df is not None and "bench_close" not in work.columns:
+            work = attach_benchmark(work, "^NSEI", years=10.0, bench_df=nifty_df)
+        p = _prep_stock_frame(work)
+        prev_c = p["close"].shift(1)
+        ret1 = p["close"] / prev_c - 1.0
+        span = (p["high"] - p["low"]).abs()
+        is_lc = (span <= 1e-6 * p["close"]) & (ret1 <= -0.045)
+        p["lc_today"] = is_lc.fillna(False).astype(bool)
+        p["lc_10d"] = is_lc.rolling(10, min_periods=1).max().fillna(0).astype(bool)
+        p["avg_val_20_cr"] = (p["close"] * p["volume"]).rolling(20, min_periods=20).mean() / 1e7
+        prepped[sym] = p
+
+    if not prepped:
+        raise ValueError("No cached symbols with >= 260 bars available for Paper Bot replay.")
+
+    all_dates = sorted({ts for df in prepped.values() for ts in df.index})
+    end_ts = all_dates[-1]
+    target_start = end_ts - pd.DateOffset(months=max(1, int(months)))
+    sim_dates = [d for d in all_dates if d >= target_start]
+    if len(sim_dates) < 5:
+        raise ValueError("Insufficient cached bars for requested replay period.")
+
+    n_days = len(sim_dates)
+    sym_list = list(prepped.keys())
+    date_strs = [ts.date().isoformat() for ts in sim_dates]
+
+    f_cols = ("open", "close", "sma_200", "atr_20", "ret_126", "ret_252", "rs_252", "high_252", "avg_val_20_cr")
+    arr: dict[str, dict[str, np.ndarray]] = {c: {} for c in f_cols}
+    arr_lc10: dict[str, np.ndarray] = {}
+    arr_lct: dict[str, np.ndarray] = {}
+    for sym, df in prepped.items():
+        al = df.reindex(sim_dates)
+        for c in f_cols:
+            arr[c][sym] = al[c].to_numpy(dtype=float, na_value=np.nan)
+        arr_lc10[sym] = al["lc_10d"].fillna(False).to_numpy(dtype=bool)
+        arr_lct[sym] = al["lc_today"].fillna(False).to_numpy(dtype=bool)
+    # Free full DataFrames before simulation loop
+    prepped.clear()
+
+    # Load benchmark ETF closes aligned to sim_dates
+    bench_aligned: dict[str, np.ndarray] = {}
+    bench_units: dict[str, float] = {}
+    for etf in BENCHMARK_ETFS:
+        bdf = bench_frames.get(etf) if bench_frames is not None else _load_cached_df(etf)
+        if bdf is None or bdf.empty:
+            continue
+        bc = bdf["close"].sort_index().reindex(sim_dates, method="ffill").to_numpy(dtype=float, na_value=np.nan)
+        valid_i = np.flatnonzero(np.isfinite(bc))
+        if len(valid_i) >= 1 and bc[valid_i[0]] > 0:
+            bench_aligned[etf] = bc
+            bench_units[etf] = initial_capital / float(bc[valid_i[0]])
+
+    arr_o, arr_c, arr_s200, arr_a = arr["open"], arr["close"], arr["sma_200"], arr["atr_20"]
+    arr_r126, arr_r252, arr_rs252, arr_h252, arr_val = (
+        arr["ret_126"], arr["ret_252"], arr["rs_252"], arr["high_252"], arr["avg_val_20_cr"]
+    )
+    _isf = np.isfinite
+    half_slot = slot_size * 0.5
+
+    cash = float(initial_capital)
+    realized_pnl = 0.0
+    est_tax_total = 0.0
+    total_costs = 0.0
+    holdings: dict[str, dict[str, Any]] = {}
+    pending: list[dict[str, Any]] = []
+    trades: list[dict[str, Any]] = []
+    nav_history: list[dict[str, Any]] = []
+    peak_eq = float(initial_capital)
+    max_dd = 0.0
+
+    for idx in range(n_days):
+        ts = sim_dates[idx]
+        d_str = date_strs[idx]
+
+        # 1. Execute orders queued on previous close at today's open
+        for o in pending:
+            sym = o["symbol"]
+            op = arr_o[sym][idx]
+            if not _isf(op) or op <= 0:
+                continue
+            op_f = float(op)
+            act = o["action"]
+            if act == "SELL" and sym in holdings:
+                h = holdings.pop(sym)
+                qty = int(h["qty"])
+                fp = op_f * (1.0 - slippage)
+                gross = qty * fp
+                fee = gross * commission
+                net = gross - fee
+                slip_c = qty * op_f * slippage
+                pnl = net - float(h["cost"])
+                hd = max(0, (ts - pd.Timestamp(h["entry_date"])).days)
+                tax = max(0.0, pnl) * (ltcg_tax_rate if hd >= 365 else stcg_tax_rate)
+                cash += net
+                realized_pnl += pnl
+                est_tax_total += tax
+                total_costs += fee + slip_c
+                trades.append({
+                    "date": d_str, "action": "SELL", "symbol": sym, "qty": qty,
+                    "price": round(fp, 2), "costs": round(fee + slip_c, 2),
+                    "pnl": round(pnl, 2), "pnl_pct": round((pnl / float(h["cost"]) * 100.0) if h["cost"] else 0.0, 2),
+                    "hold_days": hd, "reason": o["reason"], "est_tax": round(tax, 2),
+                })
+            elif act == "TRIM" and sym in holdings:
+                h = holdings[sym]
+                fp = op_f * (1.0 - slippage)
+                qt = min(int(o["qty"]), int(h["qty"]) - 1)
+                if qt >= 1:
+                    gross = qt * fp
+                    fee = gross * commission
+                    net = gross - fee
+                    slip_c = qt * op_f * slippage
+                    frac = qt / int(h["qty"])
+                    c_slice = float(h["cost"]) * frac
+                    pnl = net - c_slice
+                    hd = max(0, (ts - pd.Timestamp(h["entry_date"])).days)
+                    tax = max(0.0, pnl) * (ltcg_tax_rate if hd >= 365 else stcg_tax_rate)
+                    h["qty"] = int(h["qty"]) - qt
+                    h["cost"] = float(h["cost"]) - c_slice
+                    cash += net
+                    realized_pnl += pnl
+                    est_tax_total += tax
+                    total_costs += fee + slip_c
+                    trades.append({
+                        "date": d_str, "action": "TRIM", "symbol": sym, "qty": qt,
+                        "price": round(fp, 2), "costs": round(fee + slip_c, 2),
+                        "pnl": round(pnl, 2), "pnl_pct": round((pnl / c_slice * 100.0) if c_slice else 0.0, 2),
+                        "hold_days": hd, "reason": o["reason"], "est_tax": round(tax, 2),
+                    })
+            elif act == "BUY" and sym not in holdings:
+                if arr_lct[sym][idx]:
+                    continue
+                bud = min(float(o["budget"]), cash)
+                fp = op_f * (1.0 + slippage)
+                qty = int(bud / (fp * (1.0 + commission)))
+                if qty < 1:
+                    continue
+                gross = qty * fp
+                fee = gross * commission
+                cost = gross + fee
+                slip_c = qty * op_f * slippage
+                if cost > cash + 1e-6:
+                    continue
+                cash -= cost
+                total_costs += fee + slip_c
+                av = arr_a[sym][idx]
+                istop = max(0.01, fp - init_atr_mult * float(av)) if _isf(av) else fp * 0.85
+                holdings[sym] = {
+                    "qty": qty, "cost": cost, "avg_cost": cost / qty, "entry_date": d_str,
+                    "highest_close": fp, "initial_stop": istop, "trail_stop": istop,
+                    "last_close": float(arr_c[sym][idx]) if _isf(arr_c[sym][idx]) else fp,
+                }
+                trades.append({
+                    "date": d_str, "action": "BUY", "symbol": sym, "qty": qty,
+                    "price": round(fp, 2), "costs": round(fee + slip_c, 2),
+                    "pnl": 0.0, "pnl_pct": 0.0, "hold_days": 0, "reason": o["reason"], "est_tax": 0.0,
+                })
+        pending.clear()
+
+        # 2. Rank universe strictly on day idx close
+        scores = {s: float(arr_r252[s][idx]) for s in sym_list if _isf(arr_r252[s][idx])}
+        ranked = sorted(scores.keys(), key=lambda s: scores[s], reverse=True)
+        rmap = {s: i + 1 for i, s in enumerate(ranked)}
+
+        # 3. Update marks & trailing stops
+        invested = 0.0
+        for sym, h in holdings.items():
+            cp = arr_c[sym][idx]
+            if _isf(cp):
+                cf = float(cp)
+                h["last_close"] = cf
+                if cf > h["highest_close"]:
+                    h["highest_close"] = cf
+                av = arr_a[sym][idx]
+                if _isf(av):
+                    cand = h["highest_close"] - trail_atr_mult * float(av)
+                    if cand > h["trail_stop"]:
+                        h["trail_stop"] = cand
+            invested += int(h["qty"]) * float(h["last_close"])
+        eq = cash + invested
+        if eq > peak_eq:
+            peak_eq = eq
+        dd = (eq / peak_eq - 1.0) * 100.0 if peak_eq > 0 else 0.0
+        if dd < max_dd:
+            max_dd = dd
+
+        # 4. Record NAV + 5 ETFs
+        b_row: dict[str, float] = {}
+        for etf, bc in bench_aligned.items():
+            if _isf(bc[idx]):
+                b_row[etf] = round(bench_units[etf] * float(bc[idx]), 2)
+        nav_history.append({
+            "date": d_str,
+            "bot_equity": round(eq, 2),
+            "bot_cash": round(cash, 2),
+            "bot_invested": round(invested, 2),
+            "bot_ret_pct": round((eq / initial_capital - 1.0) * 100.0, 2),
+            "bot_open_count": len(holdings),
+            "benchmarks": b_row,
+        })
+
+        # Do not queue new orders on final bar
+        if idx == n_days - 1:
+            break
+
+        # 5. Queue exits & trims for next open
+        is_m = (idx == 0) or (ts.year != sim_dates[idx - 1].year) or (ts.month != sim_dates[idx - 1].month)
+        exited: set[str] = set()
+        for sym, h in holdings.items():
+            cp = arr_c[sym][idx]
+            if not _isf(cp):
+                continue
+            cf = float(cp)
+            rk = rmap.get(sym, 10_000)
+            s200 = arr_s200[sym][idx]
+            reason = None
+            if cf < h["initial_stop"]:
+                reason = "initial_stop"
+            elif cf < h["trail_stop"]:
+                reason = "chandelier_trail"
+            elif (sma200_exit_mode == "daily" or is_m) and _isf(s200) and cf < float(s200):
+                reason = "below_sma200"
+            elif is_m and rk > exit_rank:
+                reason = f"rank_exit (#{rk})"
+            if reason:
+                pending.append({"action": "SELL", "symbol": sym, "reason": reason})
+                exited.add(sym)
+            elif eq > 0 and (int(h["qty"]) * cf) > trim_above_pct * eq:
+                qt = int(((int(h["qty"]) * cf) - trim_to_pct * eq) / cf)
+                if 1 <= qt < int(h["qty"]):
+                    pending.append({"action": "TRIM", "symbol": sym, "qty": qt, "reason": "cap_trim"})
+
+        # 6. Queue up to max_new_buys_per_day using exact local screen rules
+        avail_cash = min(cash, max(0.0, eq * max_deployed_pct - invested))
+        free_slots = max(0, max_slots - len([s for s in holdings if s not in exited]))
+        queued_buys = 0
+        for sym in ranked:
+            if free_slots <= 0 or queued_buys >= max_new_buys_per_day or avail_cash < half_slot:
+                break
+            if sym in holdings:
+                continue
+            cp, s200, h252 = arr_c[sym][idx], arr_s200[sym][idx], arr_h252[sym][idx]
+            r126, r252, rs252, val = arr_r126[sym][idx], arr_r252[sym][idx], arr_rs252[sym][idx], arr_val[sym][idx]
+            if not (_isf(cp) and _isf(s200) and _isf(h252) and _isf(r126) and _isf(r252) and _isf(rs252) and _isf(val)):
+                continue
+            if arr_lc10[sym][idx] or float(val) < min_avg_value_cr:
+                continue
+            if float(cp) <= float(s200) or float(cp) < near_high_pct * float(h252):
+                continue
+            if float(r126) <= 0.0 or float(r252) <= 0.0 or float(rs252) <= 0.0:
+                continue
+            bud = min(slot_size, avail_cash)
+            if bud < half_slot:
+                continue
+            pending.append({
+                "action": "BUY", "symbol": sym, "budget": bud,
+                "reason": f"rank #{rmap[sym]} (12M {float(r252)*100:.1f}%)",
+            })
+            avail_cash -= bud
+            free_slots -= 1
+            queued_buys += 1
+
+    final_eq = nav_history[-1]["bot_equity"]
+    est_tax_total = _estimate_net_tax(trades, stcg_tax_rate, ltcg_tax_rate)
+    unrealized = sum((float(h["last_close"]) - float(h["avg_cost"])) * int(h["qty"]) for h in holdings.values())
+    bench_summary = []
+    for etf, bc in bench_aligned.items():
+        vi = np.flatnonzero(np.isfinite(bc))
+        end_px = float(bc[vi[-1]])
+        start_px = float(bc[vi[0]])
+        val = bench_units[etf] * end_px
+        bench_summary.append({
+            "symbol": etf,
+            "start_price": round(start_px, 2),
+            "last_price": round(end_px, 2),
+            "value": round(val, 2),
+            "return_pct": round((val / initial_capital - 1.0) * 100.0, 2),
+        })
+
+    sells = [t for t in trades if t["action"] == "SELL"]
+    wins = sum(1 for t in sells if t["pnl"] > 0)
+
+    # Minimal per-stock attribution (realized + unrealized) for concentration check
+    attrib: dict[str, dict[str, Any]] = {}
+    for t in trades:
+        if t["action"] not in ("SELL", "TRIM"):
+            continue
+        sym = t["symbol"]
+        rec = attrib.setdefault(sym, {"symbol": sym, "total_pnl": 0.0, "trades": 0, "status": "closed"})
+        rec["total_pnl"] += float(t["pnl"])
+        if t["action"] == "SELL":
+            rec["trades"] += 1
+    for sym, h in holdings.items():
+        unr = (float(h["last_close"]) - float(h["avg_cost"])) * int(h["qty"])
+        rec = attrib.setdefault(sym, {"symbol": sym, "total_pnl": 0.0, "trades": 0, "status": "open"})
+        rec["total_pnl"] += unr
+        rec["status"] = "open"
+    sorted_attrib = sorted(attrib.values(), key=lambda r: r["total_pnl"], reverse=True)
+    for r in sorted_attrib:
+        r["total_pnl"] = round(float(r["total_pnl"]), 2)
+    net_gain = final_eq - initial_capital
+    top5_sum = sum(r["total_pnl"] for r in sorted_attrib[:5])
+    top5_share_pct = round((top5_sum / net_gain) * 100.0, 1) if net_gain > 0 else None
+
+    return {
+        "universe": universe,
+        "universe_source": universe_source,
+        "universe_size": len(sym_list),
+        "months": int(months),
+        "start_date": date_strs[0],
+        "end_date": date_strs[-1],
+        "trading_days": n_days,
+        "initial_capital": round(initial_capital, 2),
+        "final_equity": round(final_eq, 2),
+        "total_return_pct": round((final_eq / initial_capital - 1.0) * 100.0, 2),
+        "after_tax_equity": round(final_eq - est_tax_total, 2),
+        "after_tax_return_pct": round(((final_eq - est_tax_total) / initial_capital - 1.0) * 100.0, 2),
+        "realized_pnl": round(realized_pnl, 2),
+        "unrealized_pnl": round(unrealized, 2),
+        "est_tax_total": round(est_tax_total, 2),
+        "total_costs": round(total_costs, 2),
+        "max_drawdown_pct": round(max_dd, 2),
+        "buys": sum(1 for t in trades if t["action"] == "BUY"),
+        "sells": len(sells),
+        "trims": sum(1 for t in trades if t["action"] == "TRIM"),
+        "win_rate_pct": round((wins / len(sells) * 100.0) if sells else 0.0, 1),
+        "open_positions": len(holdings),
+        "top5_share_pct": top5_share_pct,
+        "top_winners": sorted_attrib[:8],
+        "bottom_losers": list(reversed(sorted_attrib[-5:])) if len(sorted_attrib) > 8 else [r for r in reversed(sorted_attrib) if r["total_pnl"] < 0][:5],
+        "benchmarks": bench_summary,
+        "nav_history": nav_history,
+        "trades": list(reversed(trades[-100:])),
+        "bias_note": "Uses current cached constituents — best for checking bot mechanics, turnover & cash usage. Forward Paper Bot runs remain the bias-free test.",
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Daily Rs 10L Paper-Trading Bot (Total Market 751).")
+    parser.add_argument("--init", action="store_true", help="Initialize ledger (does not overwrite unless --reset)")
+    parser.add_argument("--reset", action="store_true", help="Reset paper bot ledger to Rs 10L cash")
+    parser.add_argument("--run", action="store_true", help="Execute daily post-close cycle")
+    parser.add_argument("--with-gemini", action="store_true", help="Enable Gemini Rs 50k/25k/0 veto gate on new BUY orders")
+    parser.add_argument("--no-refresh-universe", action="store_true", help="Skip weekly NSE CSV check")
+    parser.add_argument("--capital", type=float, default=1_000_000.0)
+    parser.add_argument("--slot-size", type=float, default=50_000.0)
+    parser.add_argument("--max-slots", type=int, default=20)
+    parser.add_argument("--max-deployed-pct", type=float, default=1.0)
+    args = parser.parse_args(argv)
+
+    if args.init or args.reset:
+        init_state(
+            initial_capital=args.capital,
+            slot_size=args.slot_size,
+            max_slots=args.max_slots,
+            max_deployed_pct=args.max_deployed_pct,
+            reset=args.reset,
+        )
+        print(f"Initialized Paper Bot ledger in {PAPER_BOT_DIR}")
+    if args.run:
+        snap = run_daily(with_gemini=args.with_gemini, refresh_universe=not args.no_refresh_universe)
+        print(snap["last_run_summary"])
+        print(
+            f"Equity: Rs {snap['equity']:,.0f} ({snap['total_return_pct']:+.2f}%) | "
+            f"Cash: Rs {snap['cash']:,.0f} | Holdings: {len(snap['holdings'])} | "
+            f"Est Tax: Rs {snap['est_tax_total']:,.0f}"
+        )
+        for b in snap["benchmarks"]:
+            print(f"  Benchmark {b['symbol']:<14} Rs {b['value']:>12,.0f} ({b['return_pct']:+.2f}%)")
+    if not (args.init or args.reset or args.run):
+        snap = load_bot_snapshot()
+        print(snap["last_run_summary"])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

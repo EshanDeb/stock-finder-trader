@@ -1,0 +1,4 @@
+# Extra mid & small cap NSE stocks always merged into the Nifty 200 universe.
+# Add or remove tickers freely (one per line, NSE symbol without .NS).
+AZAD
+SAILIFE

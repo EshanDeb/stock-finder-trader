@@ -1,0 +1,233 @@
+import React, { useEffect, useState } from "react";
+import { api, SeriesResponse, StrategyInfo } from "./api";
+import SignalCard from "./components/SignalCard";
+import TradePlan from "./components/TradePlan";
+import PriceChart from "./components/PriceChart";
+import Checklist from "./components/Checklist";
+import Replay from "./components/Replay";
+import StrategyBuilder from "./components/StrategyBuilder";
+import Backtest from "./components/Backtest";
+import Finder from "./components/Finder";
+import PaperBot from "./components/PaperBot";
+
+type Tab = "paper" | "finder" | "analyze" | "replay" | "backtest" | "builder";
+
+export default function App() {
+  const [symbol, setSymbol] = useState<string>(
+    () => localStorage.getItem("sa_symbol") || "RELIANCE"
+  );
+  const [years, setYears] = useState<number>(2);
+  const [longMa, setLongMa] = useState<number>(200);
+  const [strategies, setStrategies] = useState<StrategyInfo[]>([]);
+  const [strategy, setStrategy] = useState<string>(
+    () => localStorage.getItem("sa_strategy") || "trend_breakout"
+  );
+  const [tab, setTab] = useState<Tab>("analyze");
+  const [visited, setVisited] = useState<Record<Tab, boolean>>({
+    paper: false,
+    finder: false,
+    analyze: true,
+    replay: false,
+    backtest: false,
+    builder: false,
+  });
+
+  const switchTab = (next: Tab) => {
+    setTab(next);
+    setVisited((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
+  };
+
+  const [seriesData, setSeriesData] = useState<SeriesResponse | null>(null);
+  const [loading, setLoading] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    api
+      .strategies()
+      .then((res) => setStrategies(res.strategies))
+      .catch(() => {});
+  }, []);
+
+  const runAnalyze = async (symOverride?: string) => {
+    const cleanSym = (symOverride ?? symbol).trim().toUpperCase();
+    if (!cleanSym) return;
+    setSymbol(cleanSym);
+    localStorage.setItem("sa_symbol", cleanSym);
+    localStorage.setItem("sa_strategy", strategy);
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await api.series(cleanSym, years, longMa, strategy);
+      setSeriesData(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    runAnalyze();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const useStrategyInTab = (key: string, targetTab: "analyze" | "replay") => {
+    setStrategy(key);
+    localStorage.setItem("sa_strategy", key);
+    switchTab(targetTab);
+    if (targetTab === "analyze") {
+      setTimeout(() => {
+        api
+          .series(symbol.trim().toUpperCase(), years, longMa, key)
+          .then((data) => setSeriesData(data))
+          .catch(() => {});
+      }, 0);
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <form
+        className="top-bar"
+        onSubmit={(e) => {
+          e.preventDefault();
+          runAnalyze();
+        }}
+      >
+        <span className="brand">stock-analyzer</span>
+        <input
+          value={symbol}
+          onChange={(e) => setSymbol(e.target.value.toUpperCase())}
+          placeholder="NSE Symbol (e.g. RELIANCE)"
+          aria-label="Symbol"
+          style={{ width: 170 }}
+        />
+        <select
+          value={years}
+          onChange={(e) => setYears(Number(e.target.value))}
+          aria-label="Years"
+        >
+          {[1, 2, 3, 5, 10].map((y) => (
+            <option key={y} value={y}>
+              {y}Y
+            </option>
+          ))}
+        </select>
+        <select
+          value={longMa}
+          onChange={(e) => setLongMa(Number(e.target.value))}
+          aria-label="Long MA"
+        >
+          {[200, 150, 100].map((m) => (
+            <option key={m} value={m}>
+              SMA{m}
+            </option>
+          ))}
+        </select>
+        <select
+          value={strategy}
+          onChange={(e) => {
+            setStrategy(e.target.value);
+            localStorage.setItem("sa_strategy", e.target.value);
+          }}
+          aria-label="Strategy"
+        >
+          {strategies.length === 0 ? (
+            <option value="trend_breakout">Trend Breakout</option>
+          ) : (
+            strategies.map((s) => (
+              <option key={s.key} value={s.key}>
+                {s.name}
+              </option>
+            ))
+          )}
+        </select>
+        <button type="submit" className="primary" disabled={loading}>
+          {loading ? "Loading..." : "Analyze"}
+        </button>
+      </form>
+
+      <div className="tabs">
+        {(["paper", "finder", "analyze", "replay", "backtest", "builder"] as Tab[]).map((t) => (
+          <button
+            key={t}
+            type="button"
+            className={`tab-btn ${tab === t ? "active" : ""}`}
+            onClick={() => switchTab(t)}
+          >
+            {t === "paper"
+              ? "Paper Bot"
+              : t === "builder"
+              ? "Strategy Builder"
+              : t.charAt(0).toUpperCase() + t.slice(1)}
+          </button>
+        ))}
+      </div>
+
+      {error && <div className="error-box">{error}</div>}
+
+      {visited.paper && (
+        <div style={{ display: tab === "paper" ? "block" : "none" }}>
+          <PaperBot
+            onOpenSymbol={(sym) => {
+              switchTab("analyze");
+              runAnalyze(sym);
+            }}
+          />
+        </div>
+      )}
+
+      {visited.finder && (
+        <div style={{ display: tab === "finder" ? "block" : "none" }}>
+          <Finder
+            onOpenSymbol={(sym) => {
+              switchTab("analyze");
+              runAnalyze(sym);
+            }}
+          />
+        </div>
+      )}
+
+      {visited.analyze && seriesData && (
+        <div style={{ display: tab === "analyze" ? "block" : "none" }}>
+          <div className="grid-2">
+            <SignalCard signal={seriesData.signal} />
+            <TradePlan signal={seriesData.signal} />
+          </div>
+          <PriceChart
+            bars={seriesData.bars}
+            signal={seriesData.signal}
+            config={seriesData.config}
+          />
+          <Checklist checks={seriesData.signal.checks} />
+        </div>
+      )}
+
+      {visited.replay && (
+        <div style={{ display: tab === "replay" ? "block" : "none" }}>
+          <Replay symbol={symbol} strategy={strategy} />
+        </div>
+      )}
+
+      {visited.backtest && (
+        <div style={{ display: tab === "backtest" ? "block" : "none" }}>
+          <Backtest
+            strategy={strategy}
+            strategyName={strategies.find((s) => s.key === strategy)?.name || strategy}
+          />
+        </div>
+      )}
+
+      {visited.builder && (
+        <div style={{ display: tab === "builder" ? "block" : "none" }}>
+          <StrategyBuilder
+            symbol={symbol}
+            strategies={strategies}
+            onStrategiesChange={setStrategies}
+            onUseStrategy={useStrategyInTab}
+          />
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,9 @@
+{"expr": "ma_stack and breakout_20 and volume_surge", "why": "our entry", "split": "stock", "train": {"lift": 1.13}, "test": {"lift": 1.03}, "verdict": "noise"}
+{"expr": "golden_cross", "why": "always-in baseline state", "split": "stock", "train": {"lift": 0.92}, "test": {"lift": 0.97}, "verdict": "noise"}
+{"expr": "ma_stack and sma200_rising and near_52w_high", "why": "our regime filter alone", "split": "stock", "train": {"lift": 1.03}, "test": {"lift": 0.96}, "verdict": "noise"}
+{"expr": "ext_sma50_atr > 4", "why": "bought extended", "split": "stock", "train": {"lift": 0.97}, "test": {"lift": 1.07}, "verdict": "noise"}
+{"expr": "ma_stack and ext_sma50_atr < 2 and rs_3m > 0", "why": "pullback near rising 50-day in a leader", "split": "stock", "train": {"lift": 1.04}, "test": {"lift": 0.98}, "verdict": "noise"}
+{"expr": "golden_cross and pct_below_52w_high > 10 and pct_below_52w_high < 25", "why": "dip in trend", "split": "stock", "train": {"lift": 0.82}, "test": {"lift": 1.06}, "verdict": "noise"}
+{"expr": "rsi < 30", "why": "classic oversold", "split": "stock", "train": {"lift": 0.86}, "test": {"lift": 1.24}, "verdict": "noise"}
+{"expr": "market_above_200", "why": "Nifty above 200-day", "split": "stock", "train": {"lift": 0.96}, "test": {"lift": 0.97}, "verdict": "noise"}
+{"expr": "rs_6m > 0.3 and atr_pct < 3", "why": "leaders excluding the most volatile", "split": "stock", "train": {"lift": 1.12}, "test": {"lift": 1.28}, "verdict": "noise (close)"}

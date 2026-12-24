@@ -1,0 +1,32 @@
+{
+  "key": "momentum_12m",
+  "name": "12M Relative Momentum (No Mkt Filter)",
+  "description": "Buys when 12M return > 0, beats Nifty 50 (rs_252 > 0), and close > SMA200 (no Nifty filter, no 1st-of-month lock — use Replay cooldown ~20 bars for monthly pacing). Exits when close < SMA200; 4 ATR safety stop and 8 ATR Chandelier trail.",
+  "hypothesis": "Persistent 12-month winners above SMA200 capture multi-month trends without letting a weak index block individual leaders.",
+  "entry": {
+    "op": "all",
+    "left": null,
+    "right": null,
+    "rules": [
+      { "op": ">", "left": "ret_252", "right": 0, "right_mult": 1.0, "rules": [] },
+      { "op": ">", "left": "rs_252", "right": 0, "right_mult": 1.0, "rules": [] },
+      { "op": ">", "left": "close", "right": "sma_200", "right_mult": 1.0, "rules": [] }
+    ]
+  },
+  "exit": {
+    "op": "<",
+    "left": "close",
+    "right": "sma_200",
+    "right_mult": 1.0,
+    "rules": []
+  },
+  "trim": null,
+  "stop_atr_mult": 4.0,
+  "trailing_chandelier_mult": 8.0,
+  "max_bars": null,
+  "source_prompt": "Buy when ret_252 > 0, rs_252 > 0, and close > sma_200. Exit when close < sma_200. Stop 4 ATR, trail 8 ATR chandelier.",
+  "research_expr": "rs_6m > 0 and above_sma50 == True",
+  "unsupported_requirements": [
+    "Cross-sectional top-20 / rank > 40 rotation runs in portfolio_backtest.py (not single-stock Replay)."
+  ]
+}

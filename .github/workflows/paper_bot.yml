@@ -1,0 +1,67 @@
+name: Daily Paper Bot (Rs 10L)
+
+on:
+  schedule:
+    # 5:30 PM IST (12:00 UTC), Monday-Friday after NSE close
+    - cron: "0 12 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      with_gemini:
+        description: "Run Gemini Rs 50k/25k/0 allocation gate on new BUY orders"
+        required: false
+        default: "false"
+
+permissions:
+  contents: write
+
+jobs:
+  paper-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          if [ "${{ github.event.inputs.with_gemini }}" = "true" ]; then
+            pip install -r requirements-agent.txt
+          fi
+
+      - name: Restore OHLCV parquet cache (~22 MB)
+        uses: actions/cache@v4
+        with:
+          path: |
+            data/*.parquet
+            data/*.meta.json
+          key: ohlcv-tm750-${{ github.run_id }}
+          restore-keys: |
+            ohlcv-tm750-
+
+      - name: Run daily Paper Bot cycle
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          EXTRA=""
+          if [ "${{ github.event.inputs.with_gemini }}" = "true" ]; then
+            EXTRA="--with-gemini"
+          fi
+          python -m stock_analyzer.paper_bot --run $EXTRA
+
+      - name: Commit updated ledger JSON (~100 KB)
+        run: |
+          git config user.name "paper-bot[bot]"
+          git config user.email "paper-bot@users.noreply.github.com"
+          git add data/paper_bot/*.json universe_totalmarket.txt || true
+          if git diff --cached --quiet; then
+            echo "No ledger changes to commit."
+          else
+            git commit -m "paper-bot: daily update $(date -u +%Y-%m-%d)"
+            git push
+          fi
