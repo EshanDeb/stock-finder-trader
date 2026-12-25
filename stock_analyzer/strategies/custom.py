@@ -59,6 +59,8 @@ BASE_FIELD_DESCRIPTIONS: dict[str, str] = {
     "bench_sma": "Benchmark 200-day SMA",
     "w_frac_low": "Confirmed weekly Bill Williams Fractal 2 low (causal, 2-week confirmation lag)",
     "w_frac_high": "Confirmed weekly Bill Williams Fractal 2 high (causal, 2-week confirmation lag)",
+    "close_pos": "Close position within today's bar range: (close - low) / (high - low) in [0, 1] (>= 0.75 means upper 25%)",
+    "atr_contracting_10d": "True when ATR(14) is strictly lower than its value 10 trading sessions ago (causal)",
     "day_of_month": "Calendar day of month (1-31)",
     "month": "Calendar month number (1-12)",
     "day_of_week": "Day of week (0=Monday .. 6=Sunday)",
@@ -74,6 +76,7 @@ PARAM_PATTERNS: list[tuple[re.Pattern[str], str, int, int, str]] = [
     (re.compile(r"^ema_(\d+)$"), "ema", 2, 400, "Exponential moving average over N bars (e.g. ema_21)"),
     (re.compile(r"^rsi_(\d+)$"), "rsi", 2, 100, "Wilder RSI over N bars (e.g. rsi_2, rsi_10)"),
     (re.compile(r"^atr_(\d+)$"), "atr", 2, 100, "Wilder ATR over N bars (e.g. atr_20)"),
+    (re.compile(r"^atr_lag_(\d+)$"), "atr_lag", 1, 200, "ATR(14) shifted back N trading bars (e.g. atr_lag_10)"),
     (re.compile(r"^ret_(\d+)$"), "ret", 1, 400, "Trailing N-bar fractional return (e.g. ret_126)"),
     (re.compile(r"^high_(\d+)$"), "high", 2, 400, "Prior N-bar highest high, shifted 1 bar (e.g. high_50)"),
     (re.compile(r"^low_(\d+)$"), "low", 2, 400, "Prior N-bar lowest low, shifted 1 bar (e.g. low_10)"),
@@ -296,6 +299,8 @@ def _compute_param_series(ind: pd.DataFrame, field: str) -> pd.Series:
         return rsi(close, n)
     if kind == "atr":
         return atr(ind, n)
+    if kind == "atr_lag":
+        return (ind["atr"] if "atr" in ind.columns else atr(ind, 14)).shift(n)
     if kind == "ret":
         return close.pct_change(n)
     if kind == "high":
@@ -441,6 +446,9 @@ class CustomStrategy(Strategy):
         w_fl, w_fh = weekly_fractals(ind, width=2)
         ind["w_frac_low"] = w_fl
         ind["w_frac_high"] = w_fh
+        bar_range = (ind["high"] - ind["low"]).replace(0.0, np.nan)
+        ind["close_pos"] = (ind["close"] - ind["low"]) / bar_range
+        ind["atr_contracting_10d"] = (ind["atr"] < ind["atr"].shift(10)).fillna(False).astype(bool)
         _add_calendar_fields(ind)
         # Reuse causal research feature functions without overwriting base columns
         feat = compute_features(ind)

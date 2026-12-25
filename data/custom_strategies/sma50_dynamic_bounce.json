@@ -1,0 +1,30 @@
+{
+  "key": "sma50_dynamic_bounce",
+  "name": "SMA50 Dynamic Support Bounce",
+  "description": "Uptrend pullback bounce off SMA50 (close > SMA200, SMA50 > SMA200, ret_126 > 0, rs_252 > 0, low_10 <= 1.02*SMA50, green bounce back above SMA50). Wide trend exit: close < SMA200, 4 ATR stop, 8 ATR Chandelier trail.",
+  "hypothesis": "Strong leaders pulling back to their 50-day moving average and bouncing green offer disciplined pullback entries while wide SMA200/8 ATR exits capture full multi-month trends.",
+  "entry": {
+    "op": "all",
+    "rules": [
+      { "op": ">", "left": "close", "right": "sma_200" },
+      { "op": ">", "left": "sma_50", "right": "sma_200" },
+      { "op": ">", "left": "ret_126", "right": 0 },
+      { "op": ">", "left": "rs_252", "right": 0 },
+      { "op": "<=", "left": "low_10", "right": "sma_50", "right_mult": 1.02 },
+      { "op": ">", "left": "close", "right": "sma_50" },
+      { "op": ">", "left": "close", "right": "open" }
+    ]
+  },
+  "exit": {
+    "op": "<",
+    "left": "close",
+    "right": "sma_200"
+  },
+  "trim": null,
+  "stop_atr_mult": 4.0,
+  "trailing_chandelier_mult": 8.0,
+  "max_bars": null,
+  "source_prompt": "50-MA dynamic support pullback & bounce in an established uptrend (positive 6M return & 12M RS vs Nifty), wide SMA200 + 8 ATR Chandelier exit.",
+  "research_expr": "above_sma50 and sma200_rising and rs_6m > 0",
+  "unsupported_requirements": []
+}
