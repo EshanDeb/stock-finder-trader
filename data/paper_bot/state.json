@@ -34,7 +34,7 @@
   "est_tax_total": 0.0,
   "total_costs": 0.0,
   "last_run_date": "2026-12-24",
-  "last_run_at": "2026-12-24T17:33:34",
+  "last_run_at": "2026-12-25T15:53:43",
   "last_universe_size": 726,
   "last_screen_passed": 198,
   "last_universe_source": "universe_totalmarket.txt",
@@ -222,6 +222,66 @@
       "reason": "rank #19 (12M 147.5%, RS 150.4%)",
       "rank": 19,
       "alloc_verdict": "APPROVE"
+    },
+    {
+      "action": "BUY",
+      "symbol": "QPOWER.NS",
+      "signal_date": "2026-12-24",
+      "budget": 50000.0,
+      "est_price": 1694.6,
+      "est_qty": 29,
+      "stop_ref": 1392.92,
+      "reason": "rank #20 (12M 143.4%, RS 146.3%)",
+      "rank": 20,
+      "alloc_verdict": "APPROVE"
+    },
+    {
+      "action": "BUY",
+      "symbol": "ICIL.NS",
+      "signal_date": "2026-12-24",
+      "budget": 50000.0,
+      "est_price": 681.85,
+      "est_qty": 73,
+      "stop_ref": 566.22,
+      "reason": "rank #21 (12M 141.1%, RS 144.0%)",
+      "rank": 21,
+      "alloc_verdict": "APPROVE"
+    },
+    {
+      "action": "BUY",
+      "symbol": "NEOGEN.NS",
+      "signal_date": "2026-12-24",
+      "budget": 50000.0,
+      "est_price": 2596.6,
+      "est_qty": 19,
+      "stop_ref": 2062.36,
+      "reason": "rank #22 (12M 140.9%, RS 143.7%)",
+      "rank": 22,
+      "alloc_verdict": "APPROVE"
+    },
+    {
+      "action": "BUY",
+      "symbol": "PARAS.NS",
+      "signal_date": "2026-12-24",
+      "budget": 50000.0,
+      "est_price": 1577.0,
+      "est_qty": 31,
+      "stop_ref": 1279.37,
+      "reason": "rank #23 (12M 139.4%, RS 142.3%)",
+      "rank": 23,
+      "alloc_verdict": "APPROVE"
+    },
+    {
+      "action": "BUY",
+      "symbol": "MBAPL.NS",
+      "signal_date": "2026-12-24",
+      "budget": 50000.0,
+      "est_price": 192.28,
+      "est_qty": 260,
+      "stop_ref": 171.27,
+      "reason": "rank #24 (12M 137.7%, RS 140.6%)",
+      "rank": 24,
+      "alloc_verdict": "APPROVE"
     }
   ],
   "benchmark_units": {
@@ -344,7 +404,7 @@
       "rs_252_pct": 193.5,
       "ret_126_pct": 97.0,
       "pct_from_high": 0.6,
-      "avg_val_20_cr": 646.3,
+      "avg_val_20_cr": 646.1,
       "stop_ref": 2582.66,
       "held": false
     },
@@ -554,5 +614,5 @@
     }
   ],
   "last_veto_checks": [],
-  "last_run_summary": "As of 2026-12-24: scanned 726 stocks (198 passed screen) | filled 0 order(s), queued 15 for next open"
+  "last_run_summary": "As of 2026-12-24: scanned 726 stocks (198 passed screen) | filled 0 order(s), queued 20 for next open"
 }
