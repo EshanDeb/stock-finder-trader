@@ -911,7 +911,7 @@ def replay_paper_bot(
     near_high_pct: float = 0.80,
     exit_rank: int = 40,
     init_atr_mult: float = 4.0,
-    trail_atr_mult: float = 8.0,
+    trail_atr_mult: Optional[float] = 8.0,
     trim_above_pct: float = 0.10,
     trim_to_pct: float = 0.07,
     slippage: float = 0.001,
@@ -942,10 +942,9 @@ def replay_paper_bot(
     if use_custom:
         from .strategies import CustomStrategy
         from .strategies.custom import eval_rule_series
-        if isinstance(strategy_obj, CustomStrategy):
-            init_atr_mult = float(strategy_obj.spec.stop_atr_mult)
-            if strategy_obj.spec.trailing_chandelier_mult is not None:
-                trail_atr_mult = float(strategy_obj.spec.trailing_chandelier_mult)
+        init_atr_mult = float(getattr(strategy_obj, "stop_atr_mult", init_atr_mult))
+        raw_trail = getattr(strategy_obj, "trail_atr_mult", None)
+        trail_atr_mult = float(raw_trail) if raw_trail is not None else None
 
     prepped: dict[str, pd.DataFrame] = {}
     for sym in raw_syms:
@@ -1162,7 +1161,7 @@ def replay_paper_bot(
                 if cf > h["highest_close"]:
                     h["highest_close"] = cf
                 av = arr_a[sym][idx]
-                if _isf(av):
+                if trail_atr_mult is not None and _isf(av):
                     cand = h["highest_close"] - trail_atr_mult * float(av)
                     if cand > h["trail_stop"]:
                         h["trail_stop"] = cand
@@ -1206,7 +1205,7 @@ def replay_paper_bot(
             reason = None
             if cf < h["initial_stop"]:
                 reason = "initial_stop"
-            elif cf < h["trail_stop"]:
+            elif trail_atr_mult is not None and cf < h["trail_stop"]:
                 reason = "chandelier_trail"
             elif use_custom and arr_sex[sym][idx]:
                 reason = "strategy_exit"

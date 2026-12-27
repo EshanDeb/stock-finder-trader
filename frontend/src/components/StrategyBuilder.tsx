@@ -472,6 +472,7 @@ export default function StrategyBuilder({
               <tr>
                 <th>Name</th>
                 <th>Key</th>
+                <th>Stop / Trail</th>
                 <th>Description</th>
                 <th>Actions</th>
               </tr>
@@ -483,6 +484,14 @@ export default function StrategyBuilder({
                     <strong>{s.name}</strong>
                   </td>
                   <td style={{ fontFamily: "monospace", fontSize: 12 }}>{s.key}</td>
+                  <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>
+                    <span className="badge">
+                      {s.stop_atr_mult ?? 3} ATR /{" "}
+                      {s.trail_atr_mult !== null && s.trail_atr_mult !== undefined
+                        ? `${s.trail_atr_mult} ATR`
+                        : "Rule exit"}
+                    </span>
+                  </td>
                   <td className="muted">{s.description}</td>
                   <td style={{ whiteSpace: "nowrap" }}>
                     <button type="button" className="chip" onClick={() => onUseStrategy(s.key, "replay")}>

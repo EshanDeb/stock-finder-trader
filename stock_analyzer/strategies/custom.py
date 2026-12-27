@@ -439,6 +439,12 @@ class CustomStrategy(Strategy):
         if spec.max_bars is not None:
             reasons.append("time_stop")
         self.exit_reasons = tuple(reasons)
+        self.stop_atr_mult = float(spec.stop_atr_mult)
+        self.trail_atr_mult = (
+            float(spec.trailing_chandelier_mult)
+            if spec.trailing_chandelier_mult is not None
+            else None
+        )
         self._fields = validate_spec(spec, allow_builtin_collision=False)
 
     def indicators(self, df: pd.DataFrame) -> pd.DataFrame:

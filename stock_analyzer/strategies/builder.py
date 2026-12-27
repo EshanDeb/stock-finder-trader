@@ -30,6 +30,7 @@ def _build_system_prompt() -> str:
         "- NEVER silently substitute a dummy/unrelated rule (like close > sma_200) if the user asks for something not in the catalog (e.g. fundamentals, PE ratio, news, intraday bars). Put any unsupported parts into 'unsupported_requirements'.",
         "- For calendar/SIP rules (e.g. 'buy on the first of every month'), use the causal calendar flags (is_first_of_month, is_first_of_week, is_first_of_quarter, is_first_of_year, day_of_month, month, day_of_week). If the user did NOT ask for an exit rule, set 'exit' to null (do NOT invent close < sma_200).",
         "- For indicator/trend rules, prefer slow, trend-following exits and regime/momentum features (rs_6m, rs_3m, rvol_20, atr_pct, sma_100, sma_long) over fragile single-bar noise.",
+        "- Always bake in a realistic initial stop (stop_atr_mult, typically 3.0-4.0) and a Chandelier trailing stop (trailing_chandelier_mult, typically 6.0-8.0 for trend/momentum or 4.0 for tighter swings) unless the user explicitly asks for a channel exit (like Donchian low_20) or short mean-reversion exit without one.",
         "- Use RuleNode format: {\"op\": ..., \"left\": ..., \"right\": ..., \"rules\": [...]}.",
         "  * For op='all' or 'any': set 'rules' to a list of child RuleNodes; omit left/right.",
         "  * For op='not': set 'rules' to a 1-element list; omit left/right.",

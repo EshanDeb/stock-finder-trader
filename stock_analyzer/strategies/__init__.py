@@ -63,6 +63,8 @@ def list_strategies(custom_dir: Path | None = None) -> list[dict[str, Any]]:
                 "name": cls.name,
                 "description": cls.description,
                 "exit_reasons": list(cls.exit_reasons),
+                "stop_atr_mult": cls.stop_atr_mult,
+                "trail_atr_mult": cls.trail_atr_mult,
                 "default": k == DEFAULT_STRATEGY,
                 "custom": False,
             }
@@ -76,6 +78,8 @@ def list_strategies(custom_dir: Path | None = None) -> list[dict[str, Any]]:
                 "name": inst.name,
                 "description": inst.description,
                 "exit_reasons": list(inst.exit_reasons),
+                "stop_atr_mult": inst.stop_atr_mult,
+                "trail_atr_mult": inst.trail_atr_mult,
                 "default": False,
                 "custom": True,
                 "hypothesis": spec.hypothesis,

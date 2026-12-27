@@ -17,6 +17,8 @@ class TrendBreakoutStrategy(Strategy):
     name = "Trend Breakout"
     description = "200-day uptrend regime + 20-bar breakout or MACD bull cross + 1.5x volume surge; Chandelier 4 ATR trail."
     exit_reasons = ("initial_stop", "trailing_stop", "time_stop", "sell_signal", "below_mid_ma")
+    stop_atr_mult: float = 3.0
+    trail_atr_mult: Optional[float] = 4.0
 
     def evaluate(self, ind: pd.DataFrame, symbol: str = "") -> dict[str, Any]:
         sig = evaluate_trend_breakout(ind, self.cfg, symbol=symbol)

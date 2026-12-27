@@ -220,12 +220,9 @@ def run_portfolio_backtest(
     if is_custom_obj:
         assert strategy_obj is not None
         strategy_label = strategy_obj.key
-        init_atr_mult = float(strategy_obj.spec.stop_atr_mult) if isinstance(strategy_obj, CustomStrategy) else 3.0
-        trail_atr_mult = (
-            float(strategy_obj.spec.trailing_chandelier_mult)
-            if isinstance(strategy_obj, CustomStrategy) and strategy_obj.spec.trailing_chandelier_mult is not None
-            else None
-        )
+        init_atr_mult = float(getattr(strategy_obj, "stop_atr_mult", 3.0))
+        raw_trail = getattr(strategy_obj, "trail_atr_mult", None)
+        trail_atr_mult = float(raw_trail) if raw_trail is not None else None
         params = {
             "rebal": "daily",
             "rank_col": "rs_252",

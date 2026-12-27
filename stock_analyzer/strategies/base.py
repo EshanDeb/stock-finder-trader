@@ -94,6 +94,8 @@ class Strategy:
     name: str = ""
     description: str = ""
     exit_reasons: tuple[str, ...] = ()
+    stop_atr_mult: float = 3.0
+    trail_atr_mult: Optional[float] = None
 
     def __init__(self, cfg: Config | None = None) -> None:
         self.cfg = cfg or Config()

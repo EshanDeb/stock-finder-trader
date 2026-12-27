@@ -16,6 +16,8 @@ class TurtleStrategy(Strategy):
     name = "Turtle (System 1)"
     description = "Buy on close above prior 20-bar high; exit on close below prior 10-bar low; 2 ATR initial stop, no trailing."
     exit_reasons = ("initial_stop", "donchian_exit")
+    stop_atr_mult: float = 2.0
+    trail_atr_mult: Optional[float] = None
 
     def indicators(self, df: pd.DataFrame) -> pd.DataFrame:
         ind = super().indicators(df)

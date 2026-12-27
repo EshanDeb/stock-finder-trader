@@ -3,6 +3,8 @@ export interface StrategyInfo {
   name: string;
   description: string;
   exit_reasons: string[];
+  stop_atr_mult?: number;
+  trail_atr_mult?: number | null;
   default: boolean;
   custom?: boolean;
   hypothesis?: string;

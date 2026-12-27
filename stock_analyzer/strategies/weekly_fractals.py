@@ -22,6 +22,8 @@ class WeeklyFractalsStrategy(Strategy):
         "SELL on prior weekly fractal high (use 50% sell in Replay to let winners run!), 3 ATR stop, 6 ATR trail."
     )
     exit_reasons = ("initial_stop", "trailing_stop", "fractal_high")
+    stop_atr_mult: float = 3.0
+    trail_atr_mult: Optional[float] = 6.0
 
     def indicators(self, df: pd.DataFrame) -> pd.DataFrame:
         ind = super().indicators(df)
