@@ -96,9 +96,6 @@ def _estimate_net_tax(trades: list[dict[str, Any]], stcg_rate: float = 0.20, ltc
     if net_stcg < 0 < net_ltcg:
         net_ltcg = max(0.0, net_ltcg + net_stcg)
         net_stcg = 0.0
-    elif net_ltcg < 0 < net_stcg:
-        net_stcg = max(0.0, net_stcg + net_ltcg)
-        net_ltcg = 0.0
     return round(max(0.0, net_stcg) * stcg_rate + max(0.0, net_ltcg) * ltcg_rate, 2)
 
 
@@ -108,43 +105,43 @@ def _prep_stock_frame(df: pd.DataFrame) -> pd.DataFrame:
     close = out["close"]
     high = out["high"]
     log_ret = np.log(close / close.shift(1))
+    cols: dict[str, Any] = {}
 
-    out["sma_50"] = sma(close, 50)
-    out["sma_100"] = sma(close, 100)
-    out["sma_200"] = sma(close, 200)
-    out["atr_20"] = atr(out, 20)
-    out["ret_126"] = close.pct_change(126)
-    out["ret_252"] = close.pct_change(252)
-    out["high_252"] = high.shift(1).rolling(252, min_periods=200).max()
-    out["rvol_20"] = log_ret.rolling(20, min_periods=20).std() * np.sqrt(252.0)
-    out["rvol_252"] = log_ret.rolling(252, min_periods=200).std() * np.sqrt(252.0)
-    out["vol_adj_252"] = out["ret_252"] / out["rvol_252"].replace(0.0, np.nan)
-    out["prox_52w"] = close / out["high_252"].replace(0.0, np.nan)
-    prev_c = close.shift(1)
-    ret1 = close / prev_c - 1.0
-    span = (high - out["low"]).abs()
-    is_lc = (span <= 1e-6 * close) & (ret1 <= -0.045)
-    out["lc_today"] = is_lc.fillna(False).astype(bool)
-    out["lc_10d"] = is_lc.rolling(10, min_periods=1).max().fillna(0).astype(bool)
-    out["avg_val_20_cr"] = (close * out["volume"]).rolling(20, min_periods=20).mean() / 1e7
+    cols["sma_50"] = sma(close, 50)
+    cols["sma_100"] = sma(close, 100)
+    cols["sma_200"] = sma(close, 200)
+    cols["atr_20"] = atr(out, 20)
+    cols["ret_126"] = close.pct_change(126)
+    cols["ret_252"] = close.pct_change(252)
+    cols["high_252"] = high.shift(1).rolling(252, min_periods=200).max()
+    cols["rvol_20"] = log_ret.rolling(20, min_periods=20).std() * np.sqrt(252.0)
+    cols["rvol_252"] = log_ret.rolling(252, min_periods=200).std() * np.sqrt(252.0)
+    cols["vol_adj_252"] = cols["ret_252"] / cols["rvol_252"].replace(0.0, np.nan)
+    cols["prox_52w"] = close / cols["high_252"].replace(0.0, np.nan)
+    ret1 = close / close.shift(1) - 1.0
+    is_lc = ((high - out["low"]).abs() <= 1e-6 * close) & (ret1 <= -0.045)
+    cols["lc_today"] = is_lc.fillna(False).astype(bool)
+    cols["lc_10d"] = is_lc.rolling(10, min_periods=1).max().fillna(0).astype(bool)
+    cols["avg_val_20_cr"] = (close * out["volume"]).rolling(20, min_periods=20).mean() / 1e7
 
     if "bench_close" in out.columns and out["bench_close"].notna().any():
         bc = out["bench_close"]
-        out["bench_sma_200"] = sma(bc, 200)
-        out["rs_126"] = out["ret_126"] - bc.pct_change(126)
-        out["rs_252"] = out["ret_252"] - bc.pct_change(252)
+        cols["bench_sma_200"] = sma(bc, 200)
+        cols["rs_126"] = cols["ret_126"] - bc.pct_change(126)
+        cols["rs_252"] = cols["ret_252"] - bc.pct_change(252)
     else:
-        out["bench_sma_200"] = np.nan
-        out["rs_126"] = out["ret_126"]
-        out["rs_252"] = out["ret_252"]
+        cols["bench_sma_200"] = np.nan
+        cols["rs_126"] = cols["ret_126"]
+        cols["rs_252"] = cols["ret_252"]
 
     idx = out.index if isinstance(out.index, pd.DatetimeIndex) else pd.to_datetime(out.index)
     yr = pd.Series(idx.year, index=out.index)
     mon = pd.Series(idx.month, index=out.index)
     qtr = pd.Series(idx.quarter, index=out.index)
-    out["month_start"] = ((yr != yr.shift(1)) | (mon != mon.shift(1))).fillna(True).astype(bool)
-    out["quarter_start"] = ((yr != yr.shift(1)) | (qtr != qtr.shift(1))).fillna(True).astype(bool)
-    return out
+    cols["month_start"] = ((yr != yr.shift(1)) | (mon != mon.shift(1))).fillna(True).astype(bool)
+    cols["quarter_start"] = ((yr != yr.shift(1)) | (qtr != qtr.shift(1))).fillna(True).astype(bool)
+    # Attach in one step: inserting columns one at a time dominated replay/screen runtime.
+    return pd.concat([out.drop(columns=list(cols), errors="ignore"), pd.DataFrame(cols, index=out.index)], axis=1)
 
 
 def _strategy_params(strategy: str) -> dict[str, Any]:

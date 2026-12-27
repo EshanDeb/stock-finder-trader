@@ -21,3 +21,4 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 !research/research_log.jsonl
+*.tsbuildinfo

@@ -1,14 +1,16 @@
-import React, { useEffect, useState } from "react";
+import React, { lazy, Suspense, useEffect, useState } from "react";
 import { api, SeriesResponse, StrategyInfo } from "./api";
 import SignalCard from "./components/SignalCard";
 import TradePlan from "./components/TradePlan";
 import PriceChart from "./components/PriceChart";
 import Checklist from "./components/Checklist";
-import Replay from "./components/Replay";
-import StrategyBuilder from "./components/StrategyBuilder";
-import Backtest from "./components/Backtest";
-import Finder from "./components/Finder";
-import PaperBot from "./components/PaperBot";
+
+// Tabs other than Analyze are only mounted once visited, so load their code on demand.
+const Replay = lazy(() => import("./components/Replay"));
+const StrategyBuilder = lazy(() => import("./components/StrategyBuilder"));
+const Backtest = lazy(() => import("./components/Backtest"));
+const Finder = lazy(() => import("./components/Finder"));
+const PaperBot = lazy(() => import("./components/PaperBot"));
 
 type Tab = "paper" | "finder" | "analyze" | "replay" | "backtest" | "builder";
 
@@ -114,24 +116,28 @@ export default function App() {
 
       {visited.paper && (
         <div style={{ display: tab === "paper" ? "block" : "none" }}>
-          <PaperBot
-            onOpenSymbol={(sym) => {
-              switchTab("analyze");
-              runAnalyze(sym);
-            }}
-          />
+          <Suspense fallback={<p className="muted">Loading...</p>}>
+            <PaperBot
+              onOpenSymbol={(sym) => {
+                switchTab("analyze");
+                runAnalyze(sym);
+              }}
+            />
+          </Suspense>
         </div>
       )}
 
       {visited.finder && (
         <div style={{ display: tab === "finder" ? "block" : "none" }}>
-          <Finder
-            strategies={strategies}
-            onOpenSymbol={(sym) => {
-              switchTab("analyze");
-              runAnalyze(sym);
-            }}
-          />
+          <Suspense fallback={<p className="muted">Loading...</p>}>
+            <Finder
+              strategies={strategies}
+              onOpenSymbol={(sym) => {
+                switchTab("analyze");
+                runAnalyze(sym);
+              }}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -230,39 +236,45 @@ export default function App() {
 
       {visited.replay && (
         <div style={{ display: tab === "replay" ? "block" : "none" }}>
-          <Replay
-            symbol={symbol}
-            strategy={strategy}
-            strategies={strategies}
-            onSymbolChange={(s) => {
-              setSymbol(s);
-              localStorage.setItem("sa_symbol", s);
-            }}
-            onStrategyChange={(k) => {
-              setStrategy(k);
-              localStorage.setItem("sa_strategy", k);
-            }}
-          />
+          <Suspense fallback={<p className="muted">Loading...</p>}>
+            <Replay
+              symbol={symbol}
+              strategy={strategy}
+              strategies={strategies}
+              onSymbolChange={(s) => {
+                setSymbol(s);
+                localStorage.setItem("sa_symbol", s);
+              }}
+              onStrategyChange={(k) => {
+                setStrategy(k);
+                localStorage.setItem("sa_strategy", k);
+              }}
+            />
+          </Suspense>
         </div>
       )}
 
       {visited.backtest && (
         <div style={{ display: tab === "backtest" ? "block" : "none" }}>
-          <Backtest
-            strategies={strategies}
-            defaultStrategy={strategy}
-          />
+          <Suspense fallback={<p className="muted">Loading...</p>}>
+            <Backtest
+              strategies={strategies}
+              defaultStrategy={strategy}
+            />
+          </Suspense>
         </div>
       )}
 
       {visited.builder && (
         <div style={{ display: tab === "builder" ? "block" : "none" }}>
-          <StrategyBuilder
-            symbol={symbol}
-            strategies={strategies}
-            onStrategiesChange={setStrategies}
-            onUseStrategy={useStrategyInTab}
-          />
+          <Suspense fallback={<p className="muted">Loading...</p>}>
+            <StrategyBuilder
+              symbol={symbol}
+              strategies={strategies}
+              onStrategiesChange={setStrategies}
+              onUseStrategy={useStrategyInTab}
+            />
+          </Suspense>
         </div>
       )}
     </div>

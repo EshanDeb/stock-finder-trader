@@ -65,14 +65,11 @@ def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     high = df["high"]
     low = df["low"]
     prev_close = df["close"].shift(1)
-    tr = pd.concat(
-        [
-            high - low,
-            (high - prev_close).abs(),
-            (low - prev_close).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
+    # fmax ignores NaN (first bar has no previous close), and avoids building a 3-column frame
+    tr = pd.Series(
+        np.fmax(np.fmax((high - low).to_numpy(), (high - prev_close).abs().to_numpy()), (low - prev_close).abs().to_numpy()),
+        index=df.index,
+    )
     return tr.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
 
 

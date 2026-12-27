@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -24,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 from .config import Config
-from .data import ROOT_DIR, _cache_paths, attach_benchmark, fetch_ohlcv, normalize_symbol
+from .data import ROOT_DIR, SPLIT_DRIFT_THRESHOLD, _cache_paths, attach_benchmark, fetch_ohlcv, normalize_symbol
 from .portfolio_backtest import _prep_stock_frame
 from .universe import TOTALMARKET_PATH, fetch_totalmarket_symbols, is_universe_stale, load_universe
 from .veto import evaluate_candidate
@@ -76,8 +77,9 @@ def _read_json(path: Path, default: Any) -> Any:
         return default
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return default
+    except (OSError, ValueError) as exc:
+        # Never fall back to the default: the next write would wipe the ledger.
+        raise RuntimeError(f"Corrupt or unreadable ledger file: {path}") from exc
 
 
 def _estimate_net_tax(trades: list[dict[str, Any]], stcg_rate: float = 0.20, ltcg_rate: float = 0.125) -> float:
@@ -92,6 +94,9 @@ def _estimate_net_tax(trades: list[dict[str, Any]], stcg_rate: float = 0.20, ltc
             net_ltcg += pnl
         else:
             net_stcg += pnl
+    if net_stcg < 0:
+        # A net short-term loss can also be set off against long-term gains (not the reverse).
+        net_ltcg += net_stcg
     return max(0.0, net_stcg) * stcg_rate + max(0.0, net_ltcg) * ltcg_rate
 
 
@@ -402,6 +407,33 @@ def _fetch_one_streamed(
     return df
 
 
+def _adjustment_factor(df: Optional[pd.DataFrame], ref_date: Optional[str], ref_close: Any) -> float:
+    """How far the data source has re-adjusted history since we recorded `ref_close`.
+
+    Prices are split/bonus adjusted retroactively, so a stored entry price or stop goes stale
+    after a corporate action. Returns 1.0 when nothing material changed or it cannot be checked.
+    """
+    if df is None or not ref_date or not ref_close:
+        return 1.0
+    ts = pd.Timestamp(ref_date)
+    if ts not in df.index:
+        return 1.0
+    now = float(df["close"].loc[ts])
+    if not np.isfinite(now) or now <= 0:
+        return 1.0
+    factor = now / float(ref_close)
+    return factor if abs(factor - 1.0) > SPLIT_DRIFT_THRESHOLD else 1.0
+
+
+def _rescale_holding(h: dict[str, Any], factor: float) -> None:
+    """Restate a holding in the new price basis; total cost is unchanged."""
+    h["qty"] = max(1, int(round(int(h["qty"]) / factor)))
+    h["avg_cost"] = float(h["cost"]) / h["qty"]
+    for key in ("highest_close", "initial_stop", "trail_stop", "last_close"):
+        if h.get(key) is not None:
+            h[key] = float(h[key]) * factor
+
+
 def run_daily(
     base_dir: Path = PAPER_BOT_DIR,
     with_gemini: bool = False,
@@ -472,7 +504,8 @@ def run_daily(
 
     # 3. Stream all stocks one-by-one (<50 MB RAM!)
     snaps: dict[str, dict[str, Any]] = {}
-    max_date = ""
+    factors: dict[str, float] = {}
+    held = state.get("holdings", {})
     for sym in scan_syms:
         df = _fetch_one_streamed(sym, years, price_frames, net_counter, batch_sleep=batch_sleep)
         if df is None or df.empty:
@@ -480,14 +513,33 @@ def run_daily(
         snap = _compute_stock_snapshot(df, nifty_df, sym, years)
         if snap is not None:
             snaps[sym] = snap
-            if snap["date"] > max_date:
-                max_date = snap["date"]
+        if sym in held:
+            h = held[sym]
+            factor = _adjustment_factor(df, h.get("ref_date") or state.get("last_run_date"), h.get("ref_close") or h.get("last_close"))
+            if factor != 1.0:
+                factors[sym] = factor
 
-    as_of = as_of_override or (
-        nifty_df.index[-1].date().isoformat() if (nifty_df is not None and not nifty_df.empty and isinstance(nifty_df.index[-1], pd.Timestamp)) else max_date
-    )
+    # The session being processed is the latest bar of most stocks. The index feed can lag
+    # the stock feed, so it is not used to date the run.
+    date_counts = Counter(sn["date"] for sn in snaps.values())
+    as_of = as_of_override or (max(date_counts, key=lambda d: (date_counts[d], d)) if date_counts else "")
     if not as_of:
         raise RuntimeError("No valid market data available to run Paper Bot.")
+    last_run = state.get("last_run_date")
+    if last_run and as_of < last_run:
+        raise RuntimeError(f"Market data ({as_of}) is older than the last run ({last_run}); ledger left untouched.")
+    fresh = {s for s, sn in snaps.items() if sn["date"] == as_of}
+    min_coverage = float(cfg.get("min_coverage", 0.8))
+    if len(fresh) < min_coverage * len(snaps):
+        raise RuntimeError(
+            f"Only {len(fresh)}/{len(snaps)} stocks have a {as_of} bar; ledger left untouched. Re-run later."
+        )
+    if nifty_df is not None and not nifty_df.empty:
+        nc = nifty_df["close"].loc[:pd.Timestamp(as_of)].dropna()
+        if len(nc) >= 200:
+            nifty_close = round(float(nc.iloc[-1]), 2)
+            nifty_sma_200 = round(float(nc.rolling(200).mean().iloc[-1]), 2)
+            mkt_above_200 = bool(nifty_close > nifty_sma_200)
 
     # 4. Execute pending orders queued on an earlier trading day at today's real open
     holdings: dict[str, dict[str, Any]] = state.get("holdings", {})
@@ -495,6 +547,15 @@ def run_daily(
     realized_pnl = float(state.get("realized_pnl", 0.0))
     est_tax_total = float(state.get("est_tax_total", 0.0))
     total_costs = float(state.get("total_costs", 0.0))
+
+    adjusted: list[str] = []
+    for sym, factor in factors.items():
+        _rescale_holding(holdings[sym], factor)
+        holdings[sym]["ref_date"] = None  # re-anchored when marked below
+        adjusted.append(f"{sym} x{factor:.4g}")
+    for order in state.get("pending_orders", []):
+        if order["symbol"] in factors and order.get("qty"):
+            order["qty"] = int(round(int(order["qty"]) / factors[order["symbol"]]))
 
     remaining_pending: list[dict[str, Any]] = []
     filled_today: list[str] = []
@@ -504,8 +565,10 @@ def run_daily(
             continue
         sym = order["symbol"]
         snap = snaps.get(sym)
-        if snap is None or snap.get("open") is None or snap["open"] <= 0:
-            remaining_pending.append(order)
+        if sym not in fresh or snap.get("open") is None or snap["open"] <= 0:
+            # No bar for this session: never fill at an old price. Exits wait, buys lapse.
+            if order["action"] != "BUY":
+                remaining_pending.append(order)
             continue
         op = float(snap["open"])
         act = order["action"]
@@ -613,6 +676,8 @@ def run_daily(
                 "initial_stop": init_stop,
                 "trail_stop": init_stop,
                 "last_close": float(snap["close"]),
+                "ref_date": as_of,
+                "ref_close": float(snap["close"]),
                 "alloc_verdict": order.get("alloc_verdict", "APPROVE"),
                 "last_rank": order.get("rank"),
             }
@@ -637,17 +702,18 @@ def run_daily(
             filled_today.append(f"BUY {sym} x{qty}")
 
     # 5. Rank eligible universe by 12M return (for exit_rank & buy selection)
-    scores = {s: float(sn["ret_252"]) for s, sn in snaps.items() if sn.get("ret_252") is not None}
+    scores = {s: float(sn["ret_252"]) for s, sn in snaps.items() if s in fresh and sn.get("ret_252") is not None}
     ranked = sorted(scores.keys(), key=lambda s: scores[s], reverse=True)
     rank_map = {s: i + 1 for i, s in enumerate(ranked)}
 
     # 6. Mark holdings & ratchet monotonic trailing stops
     for sym, h in holdings.items():
-        snap = snaps.get(sym)
-        if snap is None:
+        if sym not in fresh:
             continue
+        snap = snaps[sym]
         c = float(snap["close"])
         h["last_close"] = c
+        h["ref_date"], h["ref_close"] = as_of, c
         h["last_rank"] = rank_map.get(sym)
         if c > float(h.get("highest_close", c)):
             h["highest_close"] = c
@@ -670,11 +736,9 @@ def run_daily(
     exited_today_syms: set[str] = set()
 
     for sym, h in holdings.items():
-        if sym in queued_syms:
+        if sym in queued_syms or sym not in fresh:
             continue
-        snap = snaps.get(sym)
-        if snap is None:
-            continue
+        snap = snaps[sym]
         c = float(snap["close"])
         rk = rank_map.get(sym, 10_000)
         reason = None
@@ -805,10 +869,17 @@ def run_daily(
         if bc.empty:
             continue
         px = float(bc.iloc[-1])
-        if etf not in bench_units and px > 0:
-            bench_units[etf] = {"units": init_cap / px, "start_price": px, "last_price": px}
+        bar_date = bc.index[-1].date().isoformat()
+        rec = bench_units.get(etf)
+        if rec is None:
+            if px <= 0:
+                continue
+            rec = bench_units[etf] = {"units": init_cap / px, "start_price": px}
         else:
-            bench_units[etf]["last_price"] = px
+            factor = _adjustment_factor(bdf, rec.get("ref_date") or last_run, rec.get("ref_close") or rec.get("last_price"))
+            rec["units"] = float(rec["units"]) / factor
+            rec["start_price"] = float(rec["start_price"]) * factor
+        rec.update({"last_price": px, "ref_date": bar_date, "ref_close": px})
         bench_row[etf] = round(float(bench_units[etf]["units"]) * px, 2)
 
     # 10. Append/update today's NAV row (idempotent for same date)
@@ -874,6 +945,8 @@ def run_daily(
                 f"As of {as_of}: scanned {len(snaps)} stocks ({len(passing_ranked)} passed screen) | "
                 f"filled {len(filled_today)} order(s), queued {len(new_pending)} for next open"
                 + (" (Gemini veto ON)" if with_gemini else "")
+                + (f" | price-adjusted: {', '.join(adjusted)}" if adjusted else "")
+                + (f" | NO DATA for held: {', '.join(sorted(set(holdings) - fresh))}" if set(holdings) - fresh else "")
             ),
         }
     )
