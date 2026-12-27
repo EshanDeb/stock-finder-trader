@@ -918,6 +918,8 @@ def replay_paper_bot(
     stcg_tax_rate: float = 0.20,
     ltcg_tax_rate: float = 0.125,
     sma200_exit_mode: str = "daily",
+    strategy: str = "momentum_12m",
+    strategy_obj: Optional[Any] = None,
     price_frames: Optional[dict[str, pd.DataFrame]] = None,
     bench_frames: Optional[dict[str, pd.DataFrame]] = None,
     nifty_df: Optional[pd.DataFrame] = None,
@@ -935,6 +937,15 @@ def replay_paper_bot(
     if nifty_df is None and price_frames is None:
         nifty_df = _load_cached_df("^NSEI")
 
+    use_custom = strategy_obj is not None and strategy != "momentum_12m"
+    if use_custom:
+        from .strategies import CustomStrategy
+        from .strategies.custom import eval_rule_series
+        if isinstance(strategy_obj, CustomStrategy):
+            init_atr_mult = float(strategy_obj.spec.stop_atr_mult)
+            if strategy_obj.spec.trailing_chandelier_mult is not None:
+                trail_atr_mult = float(strategy_obj.spec.trailing_chandelier_mult)
+
     prepped: dict[str, pd.DataFrame] = {}
     for sym in raw_syms:
         df = price_frames.get(sym) if price_frames is not None else _load_cached_df(sym)
@@ -951,6 +962,36 @@ def replay_paper_bot(
         p["lc_today"] = is_lc.fillna(False).astype(bool)
         p["lc_10d"] = is_lc.rolling(10, min_periods=1).max().fillna(0).astype(bool)
         p["avg_val_20_cr"] = (p["close"] * p["volume"]).rolling(20, min_periods=20).mean() / 1e7
+        if use_custom and strategy_obj is not None:
+            from .strategies import CustomStrategy
+            from .strategies.custom import eval_rule_series
+            ind = strategy_obj.indicators(work)
+            if isinstance(strategy_obj, CustomStrategy):
+                ent = eval_rule_series(ind, strategy_obj.spec.entry).reindex(p.index).fillna(False).astype(bool)
+                ex = (
+                    eval_rule_series(ind, strategy_obj.spec.exit).reindex(p.index).fillna(False).astype(bool)
+                    if strategy_obj.spec.exit is not None
+                    else pd.Series(False, index=p.index, dtype=bool)
+                )
+            elif strategy_obj.key == "golden_cross":
+                ent = (ind["sma_mid"] > ind["sma_long"]).reindex(p.index).fillna(False).astype(bool)
+                ex = (ind["sma_mid"] < ind["sma_long"]).reindex(p.index).fillna(False).astype(bool)
+            elif strategy_obj.key == "turtle":
+                ent = (ind["close"] > ind["dc_entry_high"]).reindex(p.index).fillna(False).astype(bool)
+                ex = (ind["close"] < ind["dc_exit_low"]).reindex(p.index).fillna(False).astype(bool)
+            elif strategy_obj.key == "connors_rsi2":
+                ent = ((ind["close"] > ind["sma_long"]) & (ind["rsi2"] < 10.0)).reindex(p.index).fillna(False).astype(bool)
+                ex = (ind["close"] > ind["sma_exit"]).reindex(p.index).fillna(False).astype(bool)
+            elif strategy_obj.key == "weekly_fractals":
+                fl, fh = ind["w_frac_low"], ind["w_frac_high"]
+                ent = ((ind["close"] > ind["sma_long"]) & (ind["low"] <= 1.02 * fl) & (ind["close"] >= 0.97 * fl) & (fh > 1.08 * ind["close"])).reindex(p.index).fillna(False).astype(bool)
+                ex = (ind["high"] >= fh).reindex(p.index).fillna(False).astype(bool)
+            else:
+                ma_ok = (ind["close"] > ind["sma_short"]) & (ind["sma_short"] > ind["sma_mid"]) & (ind["sma_mid"] > ind["sma_long"])
+                ent = (ma_ok & (ind["close"] > ind["prior_high"])).reindex(p.index).fillna(False).astype(bool)
+                ex = (ind["close"] < ind["chandelier"]).reindex(p.index).fillna(False).astype(bool)
+            p["_strat_entry"] = ent
+            p["_strat_exit"] = ex
         prepped[sym] = p
 
     if not prepped:
@@ -967,16 +1008,21 @@ def replay_paper_bot(
     sym_list = list(prepped.keys())
     date_strs = [ts.date().isoformat() for ts in sim_dates]
 
-    f_cols = ("open", "close", "sma_200", "atr_20", "ret_126", "ret_252", "rs_252", "high_252", "avg_val_20_cr")
+    f_cols = ("open", "close", "sma_50", "sma_100", "sma_200", "atr_20", "ret_126", "ret_252", "rs_126", "rs_252", "high_252", "avg_val_20_cr")
     arr: dict[str, dict[str, np.ndarray]] = {c: {} for c in f_cols}
     arr_lc10: dict[str, np.ndarray] = {}
     arr_lct: dict[str, np.ndarray] = {}
+    arr_sent: dict[str, np.ndarray] = {}
+    arr_sex: dict[str, np.ndarray] = {}
     for sym, df in prepped.items():
         al = df.reindex(sim_dates)
         for c in f_cols:
             arr[c][sym] = al[c].to_numpy(dtype=float, na_value=np.nan)
         arr_lc10[sym] = al["lc_10d"].fillna(False).to_numpy(dtype=bool)
         arr_lct[sym] = al["lc_today"].fillna(False).to_numpy(dtype=bool)
+        if use_custom:
+            arr_sent[sym] = al["_strat_entry"].fillna(False).to_numpy(dtype=bool)
+            arr_sex[sym] = al["_strat_exit"].fillna(False).to_numpy(dtype=bool)
     # Free full DataFrames before simulation loop
     prepped.clear()
 
@@ -1161,7 +1207,9 @@ def replay_paper_bot(
                 reason = "initial_stop"
             elif cf < h["trail_stop"]:
                 reason = "chandelier_trail"
-            elif (sma200_exit_mode == "daily" or is_m) and _isf(s200) and cf < float(s200):
+            elif use_custom and arr_sex[sym][idx]:
+                reason = "strategy_exit"
+            elif (not use_custom) and (sma200_exit_mode == "daily" or is_m) and _isf(s200) and cf < float(s200):
                 reason = "below_sma200"
             elif is_m and rk > exit_rank:
                 reason = f"rank_exit (#{rk})"
@@ -1188,10 +1236,14 @@ def replay_paper_bot(
                 continue
             if arr_lc10[sym][idx] or float(val) < min_avg_value_cr:
                 continue
-            if float(cp) <= float(s200) or float(cp) < near_high_pct * float(h252):
-                continue
-            if float(r126) <= 0.0 or float(r252) <= 0.0 or float(rs252) <= 0.0:
-                continue
+            if use_custom:
+                if not arr_sent[sym][idx] or arr_sex[sym][idx]:
+                    continue
+            else:
+                if float(cp) <= float(s200) or float(cp) < near_high_pct * float(h252):
+                    continue
+                if float(r126) <= 0.0 or float(r252) <= 0.0 or float(rs252) <= 0.0:
+                    continue
             bud = min(slot_size, avail_cash)
             if bud < half_slot:
                 continue
@@ -1246,6 +1298,7 @@ def replay_paper_bot(
     top5_share_pct = round((top5_sum / net_gain) * 100.0, 1) if net_gain > 0 else None
 
     return {
+        "strategy": strategy_obj.key if use_custom and strategy_obj is not None else strategy,
         "universe": universe,
         "universe_source": universe_source,
         "universe_size": len(sym_list),
@@ -1409,7 +1462,7 @@ def send_discord_notification(
             {"name": f"Open Holdings ({len(holdings)})", "value": holdings_txt, "inline": False},
             {"name": "vs 5 Benchmark ETFs", "value": bench_txt, "inline": False},
         ],
-        "footer": {"text": "stock-finder-trader • Scheduled Mon-Fri 5:30 PM IST"},
+        "footer": {"text": "stock-finder-trader • Scheduled Mon-Fri 5:47 PM IST"},
     }
 
     payload = json.dumps({"username": "Paper Bot", "embeds": [embed]}).encode("utf-8")

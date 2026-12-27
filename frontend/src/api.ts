@@ -298,6 +298,7 @@ export interface PaperBotSnapshot {
 }
 
 export interface PaperBotBacktestResponse {
+  strategy?: string;
   universe: string;
   universe_source: string;
   universe_size: number;
@@ -743,7 +744,11 @@ export const api = {
     return cachedHttp<ReplayResponse>(`/replay/${encodeURIComponent(String(symbol))}?${qs}`);
   },
   backtestUniverses: () =>
-    http<{ universes: BacktestUniverseInfo[]; portfolio_presets: string[] }>("/backtest/universes"),
+    http<{
+      universes: BacktestUniverseInfo[];
+      portfolio_presets: string[];
+      portfolio_preset_labels?: Record<string, string>;
+    }>("/backtest/universes"),
   backtestFetchNifty200: async () => {
     const res = await http<{ fetched: number; universes: BacktestUniverseInfo[] }>("/backtest/fetch-nifty200", {
       method: "POST",
@@ -847,6 +852,7 @@ export const api = {
   paperBotBacktest: (body: {
     months: number;
     universe: string;
+    strategy?: string;
     initial_capital: number;
     slot_size: number;
     max_slots: number;

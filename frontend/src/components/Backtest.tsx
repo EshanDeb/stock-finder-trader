@@ -17,11 +17,12 @@ import {
   BacktestUniverseInfo,
   PaperBotBacktestResponse,
   PaperBotNavRow,
+  StrategyInfo,
 } from "../api";
 
 interface Props {
-  strategy: string;
-  strategyName: string;
+  strategies: StrategyInfo[];
+  defaultStrategy?: string;
 }
 
 type SortKey = "total_pnl" | "win_rate" | "trades" | "avg_pnl_pct" | "avg_bars_held" | "symbol";
@@ -233,12 +234,12 @@ function PaperBotReplayChart({ rows }: { rows: PaperBotNavRow[] }) {
   return <div ref={ref} style={{ width: "100%", height: 240, marginTop: 10 }} />;
 }
 
-export default function Backtest({ strategy, strategyName }: Props) {
+export default function Backtest({ strategies, defaultStrategy }: Props) {
   const [universes, setUniverses] = useState<BacktestUniverseInfo[]>([]);
   const [presets, setPresets] = useState<string[]>([]);
+  const [presetLabels, setPresetLabels] = useState<Record<string, string>>({});
   const [universe, setUniverse] = useState<string>("nifty200");
-  const [useRankedPreset, setUseRankedPreset] = useState<boolean>(true);
-  const [rankedKey, setRankedKey] = useState<string>("momentum_12m");
+  const [selectedStrategy, setSelectedStrategy] = useState<string>("momentum_12m");
   const [years, setYears] = useState<number>(10);
   const [slots, setSlots] = useState<number>(20);
   const [capital, setCapital] = useState<number>(1000000);
@@ -250,6 +251,7 @@ export default function Backtest({ strategy, strategyName }: Props) {
   const [rolling, setRolling] = useState<BacktestRollingResponse | null>(null);
   const [pbReplay, setPbReplay] = useState<PaperBotBacktestResponse | null>(null);
   const [pbUniverse, setPbUniverse] = useState<string>("totalmarket");
+  const [pbStrategy, setPbStrategy] = useState<string>("momentum_12m");
   const [pbMonths, setPbMonths] = useState<number>(12);
   const [selectedStock, setSelectedStock] = useState<BacktestStockChartResponse | null>(null);
   const [sortKey, setSortKey] = useState<SortKey>("total_pnl");
@@ -267,6 +269,10 @@ export default function Backtest({ strategy, strategyName }: Props) {
       .then((res) => {
         setUniverses(res.universes);
         setPresets(res.portfolio_presets);
+        setPresetLabels(res.portfolio_preset_labels || {});
+        if (defaultStrategy && res.portfolio_presets.includes(defaultStrategy)) {
+          setSelectedStrategy(defaultStrategy);
+        }
       })
       .catch(() => {});
   };
@@ -289,6 +295,12 @@ export default function Backtest({ strategy, strategyName }: Props) {
     }
   };
 
+  const isPreset = presets.includes(selectedStrategy);
+  const selectedStrategyLabel =
+    presetLabels[selectedStrategy] ||
+    strategies.find((s) => s.key === selectedStrategy)?.name ||
+    selectedStrategy;
+
   const handlePaperBotReplay = async () => {
     setLoading("pbreplay");
     setError(null);
@@ -296,6 +308,7 @@ export default function Backtest({ strategy, strategyName }: Props) {
       const res = await api.paperBotBacktest({
         months: pbMonths,
         universe: pbUniverse,
+        strategy: pbStrategy,
         initial_capital: capital,
         slot_size: Math.max(5000, Math.round(capital / Math.max(1, slots))),
         max_slots: slots,
@@ -316,8 +329,8 @@ export default function Backtest({ strategy, strategyName }: Props) {
     setSelectedStock(null);
     try {
       const res = await api.backtestRun({
-        strategy: useRankedPreset ? rankedKey : strategy,
-        use_ranked_preset: useRankedPreset,
+        strategy: selectedStrategy,
+        use_ranked_preset: isPreset,
         universe,
         years,
         mode: "unified",
@@ -342,8 +355,8 @@ export default function Backtest({ strategy, strategyName }: Props) {
     setError(null);
     try {
       const res = await api.backtestRolling({
-        strategy: useRankedPreset ? rankedKey : strategy,
-        use_ranked_preset: useRankedPreset,
+        strategy: selectedStrategy,
+        use_ranked_preset: isPreset,
         universe,
         years: Math.max(years, 5),
         n_slots: slots,
@@ -470,7 +483,7 @@ export default function Backtest({ strategy, strategyName }: Props) {
           <h3 style={{ margin: 0 }}>
             Portfolio Backtest —{" "}
             <span style={{ color: "var(--sma20)" }}>
-              {useRankedPreset ? rankedKey : strategyName}
+              {selectedStrategyLabel}
             </span>
           </h3>
           {nifty200Info && !nifty200Info.available && (
@@ -534,23 +547,21 @@ export default function Backtest({ strategy, strategyName }: Props) {
         <div className="toolbar" style={{ marginBottom: 0 }}>
           <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             Strategy{" "}
-            <select
-              value={useRankedPreset ? rankedKey : "__topbar__"}
-              onChange={(e) => {
-                if (e.target.value === "__topbar__") {
-                  setUseRankedPreset(false);
-                } else {
-                  setUseRankedPreset(true);
-                  setRankedKey(e.target.value);
-                }
-              }}
-            >
-              <option value="__topbar__">Top-bar: {strategyName}</option>
+            <select value={selectedStrategy} onChange={(e) => setSelectedStrategy(e.target.value)}>
               <optgroup label="Ranked Portfolio Presets">
                 {presets.map((p) => (
-                  <option key={p} value={p}>{p}</option>
+                  <option key={p} value={p}>{presetLabels[p] || p}</option>
                 ))}
               </optgroup>
+              {strategies.filter((s) => !presets.includes(s.key)).length > 0 && (
+                <optgroup label="Saved & Built-in Strategies">
+                  {strategies
+                    .filter((s) => !presets.includes(s.key))
+                    .map((s) => (
+                      <option key={s.key} value={s.key}>{s.name}</option>
+                    ))}
+                </optgroup>
+              )}
             </select>
           </label>
           <button type="button" className="primary" onClick={handleRun} disabled={loading !== null}>
@@ -572,6 +583,18 @@ export default function Backtest({ strategy, strategyName }: Props) {
             </p>
           </div>
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <select value={pbStrategy} onChange={(e) => setPbStrategy(e.target.value)} aria-label="Replay strategy">
+              <option value="momentum_12m">12M Relative Momentum (Paper Bot Default)</option>
+              {strategies.filter((s) => s.key !== "momentum_12m").length > 0 && (
+                <optgroup label="Saved & Built-in Strategies">
+                  {strategies
+                    .filter((s) => s.key !== "momentum_12m")
+                    .map((s) => (
+                      <option key={s.key} value={s.key}>{s.name}</option>
+                    ))}
+                </optgroup>
+              )}
+            </select>
             <select value={pbUniverse} onChange={(e) => setPbUniverse(e.target.value)}>
               {universes.length > 0 ? (
                 universes.map((u) => (

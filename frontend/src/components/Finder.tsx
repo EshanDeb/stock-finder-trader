@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { api, BacktestUniverseInfo, FinderResponse } from "../api";
+import { api, BacktestUniverseInfo, FinderResponse, StrategyInfo } from "../api";
 
 interface Props {
+  strategies: StrategyInfo[];
   onOpenSymbol: (symbol: string) => void;
 }
 
@@ -23,12 +24,13 @@ function fmtPct(v: number | null | undefined): string {
   return `${v.toFixed(1)}%`;
 }
 
-export default function Finder({ onOpenSymbol }: Props) {
+export default function Finder({ strategies, onOpenSymbol }: Props) {
   const [presets, setPresets] = useState<string[]>([
     "momentum_12m",
     "momentum_12m_mkt_entry",
     "high_52w",
   ]);
+  const [presetLabels, setPresetLabels] = useState<Record<string, string>>({});
   const [universes, setUniverses] = useState<BacktestUniverseInfo[]>([]);
   const [universe, setUniverse] = useState<string>("totalmarket");
   const [strategy, setStrategy] = useState<string>("momentum_12m");
@@ -55,6 +57,7 @@ export default function Finder({ onOpenSymbol }: Props) {
       .backtestUniverses()
       .then((res) => {
         setPresets(res.portfolio_presets);
+        setPresetLabels(res.portfolio_preset_labels || {});
         setUniverses(res.universes);
       })
       .catch(() => {});
@@ -185,9 +188,20 @@ export default function Finder({ onOpenSymbol }: Props) {
           <label className="muted">
             Strategy{" "}
             <select value={strategy} onChange={(e) => setStrategy(e.target.value)}>
-              {presets.map((p) => (
-                <option key={p} value={p}>{p}</option>
-              ))}
+              <optgroup label="Ranked Portfolio Presets">
+                {presets.map((p) => (
+                  <option key={p} value={p}>{presetLabels[p] || p}</option>
+                ))}
+              </optgroup>
+              {strategies.filter((s) => !presets.includes(s.key)).length > 0 && (
+                <optgroup label="Saved & Built-in Strategies">
+                  {strategies
+                    .filter((s) => !presets.includes(s.key))
+                    .map((s) => (
+                      <option key={s.key} value={s.key}>{s.name}</option>
+                    ))}
+                </optgroup>
+              )}
             </select>
           </label>
           <label className="muted">

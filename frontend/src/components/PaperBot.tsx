@@ -101,10 +101,10 @@ function formatLastRun(iso: string | null | undefined, marketDate: string | null
 }
 
 function getNextScheduledRun(): string {
-  // Cron: 0 12 * * 1-5 UTC = 5:30 PM IST, Monday-Friday
+  // Cron: 17 12 * * 1-5 UTC = 5:47 PM IST, Monday-Friday
   const now = new Date();
   const next = new Date(now);
-  next.setUTCHours(12, 0, 0, 0);
+  next.setUTCHours(12, 17, 0, 0);
   if (next.getTime() <= now.getTime()) {
     next.setUTCDate(next.getUTCDate() + 1);
   }

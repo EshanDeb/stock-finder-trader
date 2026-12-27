@@ -469,12 +469,26 @@ class BacktestRollingBody(BaseModel):
     slippage: float = Field(0.0010, ge=0, le=0.05)
 
 
+PORTFOLIO_PRESET_LABELS: dict[str, str] = {
+    "momentum_12m": "12M Relative Momentum",
+    "momentum_12m_mkt": "12M Momentum + Market Filter (Entry & Exit)",
+    "momentum_12m_mkt_entry": "12M Momentum + Market Filter (Entry Only)",
+    "momentum_12m_mkt_entry_buf3": "12M Momentum + Mkt Filter (3% SMA200 Buffer)",
+    "high_52w": "52-Week High Proximity",
+    "dual_momentum": "Dual Momentum (6M RS + Market Filter)",
+    "vol_adj_momentum": "Volatility-Adjusted Momentum",
+    "low_vol_momentum": "Low Volatility + Momentum",
+    "golden_cross_port": "Golden Cross Portfolio (Baseline)",
+}
+
+
 @app.get("/backtest/universes")
 def backtest_universes() -> dict[str, Any]:
     return _sanitize(
         {
             "universes": list_universes(),
             "portfolio_presets": list(PORTFOLIO_STRATEGIES),
+            "portfolio_preset_labels": PORTFOLIO_PRESET_LABELS,
         }
     )
 
@@ -702,6 +716,9 @@ def finder_run(body: FinderRunBody) -> dict[str, Any]:
     dfs = load_universe_dfs(fetch_list, years=body.years)
     if not dfs:
         raise HTTPException(status_code=404, detail="Could not load OHLCV data for any symbol.")
+    strat_obj = None
+    if body.strategy not in PORTFOLIO_STRATEGIES:
+        strat_obj = _resolve_strategy(body.strategy, Config())
     try:
         res = compute_finder(
             dfs,
@@ -714,6 +731,7 @@ def finder_run(body: FinderRunBody) -> dict[str, Any]:
             trim_to_pct=body.trim_to_pct,
             top_up_winners=body.top_up_winners,
             top_n_display=body.top_n_display,
+            strategy_obj=strat_obj,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -739,6 +757,7 @@ class PaperBotResetBody(BaseModel):
 class PaperBotBacktestBody(BaseModel):
     months: int = Field(3, ge=1, le=24)
     universe: str = "totalmarket"
+    strategy: str = "momentum_12m"
     initial_capital: float = Field(1_000_000.0, gt=0)
     slot_size: float = Field(50_000.0, gt=0)
     max_slots: int = Field(20, ge=1, le=50)
@@ -748,10 +767,15 @@ class PaperBotBacktestBody(BaseModel):
 
 @app.post("/paper-bot/backtest")
 def paper_bot_backtest(body: PaperBotBacktestBody) -> dict[str, Any]:
+    strat_obj = None
+    if body.strategy != "momentum_12m":
+        strat_obj = _resolve_strategy(body.strategy, Config())
     try:
         res = pb_replay(
             months=body.months,
             universe=body.universe,
+            strategy=body.strategy,
+            strategy_obj=strat_obj,
             initial_capital=body.initial_capital,
             slot_size=body.slot_size,
             max_slots=body.max_slots,

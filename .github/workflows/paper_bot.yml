@@ -2,8 +2,8 @@ name: Daily Paper Bot (Rs 10L)
 
 on:
   schedule:
-    # 5:30 PM IST (12:00 UTC), Monday-Friday after NSE close
-    - cron: "0 12 * * 1-5"
+    # 5:47 PM IST (12:17 UTC), Monday-Friday after NSE close (odd minute avoids :00 GitHub cron pile-up)
+    - cron: "17 12 * * 1-5"
   workflow_dispatch:
     inputs:
       with_gemini:

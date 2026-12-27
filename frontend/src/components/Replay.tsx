@@ -1,10 +1,13 @@
 import React, { useEffect, useState } from "react";
-import { api, ReplayResponse } from "../api";
+import { api, ReplayResponse, StrategyInfo } from "../api";
 import ReplayChart from "./ReplayChart";
 
 interface Props {
   symbol: string;
   strategy: string;
+  strategies: StrategyInfo[];
+  onSymbolChange: (sym: string) => void;
+  onStrategyChange: (key: string) => void;
 }
 
 function isoMonthsAgo(months: number): string {
@@ -13,7 +16,7 @@ function isoMonthsAgo(months: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-export default function Replay({ symbol, strategy }: Props) {
+export default function Replay({ symbol, strategy, strategies, onSymbolChange, onStrategyChange }: Props) {
   const [startDate, setStartDate] = useState<string>(() => isoMonthsAgo(12));
   const [monthsPreset, setMonthsPreset] = useState<number>(12);
   const [sizing, setSizing] = useState<"investor" | "lots" | "all_in" | "risk">("investor");
@@ -96,6 +99,30 @@ export default function Replay({ symbol, strategy }: Props) {
   return (
     <div>
       <div className="card">
+        <div className="toolbar">
+          <label className="muted">
+            Symbol{" "}
+            <input
+              value={symbol}
+              onChange={(e) => onSymbolChange(e.target.value.toUpperCase())}
+              placeholder="e.g. RELIANCE"
+              style={{ width: 130 }}
+            />
+          </label>
+          <label className="muted">
+            Strategy{" "}
+            <select value={strategy} onChange={(e) => onStrategyChange(e.target.value)}>
+              {strategies.length === 0 ? (
+                <option value={strategy}>{strategy}</option>
+              ) : (
+                strategies.map((s) => (
+                  <option key={s.key} value={s.key}>{s.name}</option>
+                ))
+              )}
+            </select>
+          </label>
+        </div>
+
         <div className="toolbar">
           <strong>Start:</strong>
           {[

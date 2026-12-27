@@ -17,6 +17,8 @@ from .portfolio_backtest import (
     load_universe_dfs,
     monthly_deploy_plan,
 )
+from .strategies import CustomStrategy, Strategy
+from .strategies.custom import eval_rule_series
 
 # Common NSE ETF / liquid / index fund patterns that sneak in from Chartink "cash segment"
 _SKIP_EXACT = frozenset(
@@ -90,14 +92,21 @@ def compute_finder(
     trim_to_pct: float = 0.07,
     top_up_winners: bool = True,
     top_n_display: int = 25,
+    strategy_obj: Optional[Strategy] = None,
 ) -> dict[str, Any]:
     """Compute today's ranked shortlist and exact SELL / TRIM / BUY / TOP_UP action sheet."""
-    if strategy not in PORTFOLIO_STRATEGIES:
+    use_obj = strategy_obj is not None and strategy not in PORTFOLIO_STRATEGIES
+    if not use_obj and strategy not in PORTFOLIO_STRATEGIES:
         raise ValueError(f"Unknown finder strategy '{strategy}'. Valid: {PORTFOLIO_STRATEGIES}")
     if cash < 0:
         raise ValueError("cash must be >= 0")
 
-    params = _strategy_params(strategy)
+    if use_obj:
+        assert strategy_obj is not None
+        init_atr = float(strategy_obj.spec.stop_atr_mult) if isinstance(strategy_obj, CustomStrategy) else 4.0
+        params = {"rebal": "month", "rank_col": "ret_252", "init_atr": init_atr, "trail_atr": 8.0, "mkt_filter": False}
+    else:
+        params = _strategy_params(strategy)
     holdings_list = holdings or []
 
     # Prepare latest causal snapshot for every symbol with >= 260 bars
@@ -131,6 +140,27 @@ def compute_finder(
         traded_val = p["close"] * p["volume"]
         avg_val_20_cr = float(traded_val.tail(20).mean() / 1e7) if len(traded_val) >= 20 else 0.0
 
+        # Optional custom/built-in strategy evaluation
+        strat_entry_val = False
+        strat_exit_val = False
+        if use_obj and strategy_obj is not None:
+            try:
+                ind = strategy_obj.indicators(df)
+                if isinstance(strategy_obj, CustomStrategy):
+                    strat_entry_val = bool(eval_rule_series(ind, strategy_obj.spec.entry).iloc[-1])
+                    strat_exit_val = (
+                        bool(eval_rule_series(ind, strategy_obj.spec.exit).iloc[-1])
+                        if strategy_obj.spec.exit is not None
+                        else False
+                    )
+                else:
+                    sig = strategy_obj.evaluate(ind, symbol=sym)
+                    strat_entry_val = sig.get("signal") == "BUY"
+                    strat_exit_val = sig.get("signal") == "SELL"
+            except Exception:
+                strat_entry_val = False
+                strat_exit_val = False
+
         snaps[sym] = {
             "symbol": sym,
             "date": ts.date().isoformat(),
@@ -150,6 +180,8 @@ def compute_finder(
             "prox_52w": _latest_valid(p["prox_52w"]),
             "avg_val_20_cr": avg_val_20_cr,
             "lc_10d": lc_10d,
+            "strat_entry": strat_entry_val,
+            "strat_exit": strat_exit_val,
         }
 
     if not snaps:
@@ -171,6 +203,8 @@ def compute_finder(
 
     def _passes_entry(sym: str) -> bool:
         s = snaps[sym]
+        if use_obj:
+            return bool(s.get("strat_entry", False)) and not bool(s.get("strat_exit", False))
         c, s50, s100, s200 = s["close"], s["sma_50"], s["sma_100"], s["sma_200"]
         r126, r252, rs126, rs252 = s["ret_126"], s["ret_252"], s["rs_126"], s["rs_252"]
         h252, rv20, rv252 = s["high_252"], s["rvol_20"], s["rvol_252"]
@@ -190,6 +224,8 @@ def compute_finder(
 
     def _exit_reason(sym: str) -> Optional[str]:
         s = snaps[sym]
+        if use_obj:
+            return "strategy_exit" if s.get("strat_exit", False) else None
         c, s50, s200 = s["close"], s["sma_50"], s["sma_200"]
         rk = rank_map.get(sym, 10_000)
         if strategy in ("momentum_12m", "momentum_12m_mkt", "momentum_12m_mkt_entry", "momentum_12m_mkt_entry_buf3"):
