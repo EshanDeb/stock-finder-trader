@@ -84,6 +84,7 @@ def test_paper_bot_full_lifecycle_and_gemini_sizing(tmp_path):
         as_of_override="2026-12-22",
     )
     assert len(day1_again["nav_history"]) == 1
+    assert len(day1_again["pending_orders"]) == len(day1["pending_orders"])
 
     # Day 2: fills AAA & BBB at real open; AAA crashes below SMA200 -> queues SELL
     a_c = float(s1["close"].iloc[-1])

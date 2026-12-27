@@ -731,7 +731,8 @@ def run_daily(
     free_slots = max(0, max_slots - active_slots)
 
     veto_checks: list[dict[str, Any]] = []
-    buys_queued = 0
+    # Count BUY orders already queued for this exact bar so holiday/same-day re-runs never bypass max_new_buys_per_day
+    buys_queued = len([o for o in new_pending if o["action"] == "BUY" and o.get("signal_date") == as_of])
     eval_fn = veto_fn or evaluate_candidate
 
     for sym in passing_ranked:
