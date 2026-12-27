@@ -19,14 +19,15 @@ function isoMonthsAgo(months: number): string {
 export default function Replay({ symbol, strategy, strategies, onSymbolChange, onStrategyChange }: Props) {
   const [startDate, setStartDate] = useState<string>(() => isoMonthsAgo(12));
   const [monthsPreset, setMonthsPreset] = useState<number>(12);
-  const [sizing, setSizing] = useState<"investor" | "lots" | "all_in" | "risk">("investor");
-  const [cash, setCash] = useState<number>(100000);
+  const [sizing, setSizing] = useState<"investor" | "lots" | "all_in" | "risk">("all_in");
+  const [cash, setCash] = useState<number>(50000);
   const [trimAmount, setTrimAmount] = useState<number>(0);
-  const [sellFraction, setSellFraction] = useState<number>(0.5);
+  const [sellFraction, setSellFraction] = useState<number>(1.0);
   const [strictExit, setStrictExit] = useState<boolean>(true);
   const [maxLots, setMaxLots] = useState<number>(3);
   const [cooldown, setCooldown] = useState<number>(5);
   const [riskPct, setRiskPct] = useState<number>(2);
+  const [showIgnored, setShowIgnored] = useState<boolean>(false);
 
   const [data, setData] = useState<ReplayResponse | null>(null);
   const [cursor, setCursor] = useState<number>(0);
@@ -52,7 +53,7 @@ export default function Replay({ symbol, strategy, strategies, onSymbolChange, o
         years,
         cash,
         trim_amount: trimAmount,
-        sell_fraction: sellFraction,
+        sell_fraction: sizing === "investor" ? sellFraction : 1,
         strict_strategy_exit: strictExit,
         sizing,
         max_lots: maxLots,
@@ -87,10 +88,15 @@ export default function Replay({ symbol, strategy, strategies, onSymbolChange, o
   const finished = data ? cursor >= data.steps.length - 1 : false;
 
   const events: Array<{ time: string; action: Record<string, unknown> }> = [];
+  let ignoredCount = 0;
   if (data) {
     for (let i = cursor; i >= 0; i--) {
       const st = data.steps[i];
       for (const act of st.actions) {
+        if (act.type === "IGNORED") {
+          ignoredCount += 1;
+          if (!showIgnored) continue;
+        }
         events.push({ time: st.time, action: act });
       }
     }
@@ -156,10 +162,10 @@ export default function Replay({ symbol, strategy, strategies, onSymbolChange, o
           <span className="muted" style={{ marginLeft: 8 }}>Mode:</span>
           {(
             [
-              ["investor", "Investor (Tranche)"],
-              ["lots", "Lots"],
-              ["all_in", "All-in"],
+              ["all_in", "Fixed Corpus (1 Slot)"],
+              ["lots", "Lots (Capped)"],
               ["risk", "Risk-based"],
+              ["investor", "Unlimited SIP"],
             ] as const
           ).map(([k, lbl]) => (
             <button
@@ -173,9 +179,23 @@ export default function Replay({ symbol, strategy, strategies, onSymbolChange, o
           ))}
         </div>
 
+        <p className="muted" style={{ fontSize: 12, marginTop: -4, marginBottom: 8 }}>
+          {sizing === "all_in" &&
+            "Fixed corpus (matches 1 Paper Bot slot): never adds extra cash, honors initial & trailing stops, sells 100% on exit, and re-compounds only realized cash."}
+          {sizing === "lots" &&
+            "Bounded pyramiding: buys up to Max lots × Per-lot ₹ only when closing higher, and honors initial & trailing stops."}
+          {sizing === "risk" &&
+            "Fixed corpus sized from Risk % divided by entry-to-stop distance (capped by available cash); honors initial & trailing stops."}
+          {sizing === "investor" && (
+            <span style={{ color: "var(--warning, #8a5a00)" }}>
+              Unlimited SIP mode injects a fresh tranche on every BUY signal (no cash limit) and skips initial/trailing stops — deployed capital can balloon sharply.
+            </span>
+          )}
+        </p>
+
         <div className="toolbar">
           <label className="muted">
-            {sizing === "investor" ? "Buy tranche ₹" : sizing === "lots" ? "Per-lot ₹" : "Cash ₹"}{" "}
+            {sizing === "investor" ? "Buy tranche ₹" : sizing === "lots" ? "Per-lot ₹" : "Corpus ₹"}{" "}
             <input
               type="number"
               value={cash}
@@ -465,9 +485,21 @@ export default function Replay({ symbol, strategy, strategies, onSymbolChange, o
           </div>
 
           <div className="card">
-            <h3>Event Log (newest first)</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <h3 style={{ margin: 0 }}>Event Log (newest first)</h3>
+              {ignoredCount > 0 && (
+                <label className="muted" style={{ fontSize: 12, display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <input
+                    type="checkbox"
+                    checked={showIgnored}
+                    onChange={(e) => setShowIgnored(e.target.checked)}
+                  />
+                  Show ignored ({ignoredCount})
+                </label>
+              )}
+            </div>
             {events.length === 0 ? (
-              <p className="muted">No events yet.</p>
+              <p className="muted" style={{ marginTop: 8 }}>No events yet.</p>
             ) : (
               <table>
                 <thead>

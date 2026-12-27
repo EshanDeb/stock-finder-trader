@@ -448,6 +448,8 @@ class BacktestRunBody(BaseModel):
     trim_above_pct: Optional[float] = Field(0.10, gt=0, le=1.0)
     trim_to_pct: float = Field(0.07, gt=0, le=1.0)
     top_up_winners: bool = True
+    slot_sizing: str = "compounding"
+    paper_bot_rules: bool = True
     commission: float = Field(0.0012, ge=0, le=0.05)
     slippage: float = Field(0.0010, ge=0, le=0.05)
 
@@ -465,6 +467,8 @@ class BacktestRollingBody(BaseModel):
     trim_above_pct: Optional[float] = Field(0.10, gt=0, le=1.0)
     trim_to_pct: float = Field(0.07, gt=0, le=1.0)
     top_up_winners: bool = True
+    slot_sizing: str = "compounding"
+    paper_bot_rules: bool = True
     commission: float = Field(0.0012, ge=0, le=0.05)
     slippage: float = Field(0.0010, ge=0, le=0.05)
 
@@ -515,6 +519,12 @@ def backtest_run(body: BacktestRunBody) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Could not load OHLCV data for any symbol in universe.")
 
     eff_monthly = body.monthly_addition if body.monthly_addition is not None else body.tranche_amount
+    max_end = max(df.index.max() for df in dfs.values() if df is not None and not df.empty)
+    start_date = (
+        (pd.Timestamp(max_end) - pd.DateOffset(days=int(round(body.years * 365.25)))).date().isoformat()
+        if body.years < 10.0
+        else None
+    )
     try:
         if body.use_ranked_preset or body.strategy in PORTFOLIO_STRATEGIES:
             res = run_portfolio_backtest(
@@ -528,8 +538,12 @@ def backtest_run(body: BacktestRunBody) -> dict[str, Any]:
                 trim_above_pct=body.trim_above_pct,
                 trim_to_pct=body.trim_to_pct,
                 top_up_winners=body.top_up_winners,
+                slot_sizing=body.slot_sizing,
+                paper_bot_rules=body.paper_bot_rules,
                 commission=body.commission,
                 slippage=body.slippage,
+                start_date=start_date,
+                include_etfs=True,
                 include_details=True,
             )
         else:
@@ -547,8 +561,12 @@ def backtest_run(body: BacktestRunBody) -> dict[str, Any]:
                 trim_above_pct=body.trim_above_pct,
                 trim_to_pct=body.trim_to_pct,
                 top_up_winners=body.top_up_winners,
+                slot_sizing=body.slot_sizing,
+                paper_bot_rules=body.paper_bot_rules,
                 commission=body.commission,
                 slippage=body.slippage,
+                start_date=start_date,
+                include_etfs=True,
                 include_details=True,
             )
     except ValueError as exc:
@@ -601,6 +619,8 @@ def backtest_rolling(body: BacktestRollingBody) -> dict[str, Any]:
             trim_above_pct=body.trim_above_pct,
             trim_to_pct=body.trim_to_pct,
             top_up_winners=body.top_up_winners,
+            slot_sizing=body.slot_sizing,
+            paper_bot_rules=body.paper_bot_rules,
             commission=body.commission,
             slippage=body.slippage,
             strategy_obj=strat_obj,

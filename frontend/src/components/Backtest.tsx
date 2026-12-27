@@ -15,8 +15,6 @@ import {
   BacktestStockChartResponse,
   BacktestStockRow,
   BacktestUniverseInfo,
-  PaperBotBacktestResponse,
-  PaperBotNavRow,
   StrategyInfo,
 } from "../api";
 
@@ -126,17 +124,15 @@ function StaticBacktestChart({ data }: { data: BacktestStockChartResponse }) {
 
   return (
     <div className="card">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
         <h3 style={{ margin: 0 }}>
-          {data.symbol} — Buy/Sell Markers ({data.strategy})
+          {data.symbol} — {data.strategy} Trades
         </h3>
         <span className="muted">
-          <span style={{ color: "#eb6834", fontWeight: 600 }}>SMA50</span> ·{" "}
-          <span style={{ color: "#4a3aa7", fontWeight: 600 }}>SMA200</span>
+          {data.trades.length} closed · {data.open_positions.length} open
         </span>
       </div>
-      <div ref={ref} style={{ width: "100%", height: 360 }} />
-
+      <div ref={ref} style={{ width: "100%", height: 360, marginTop: 8 }} />
       {(data.trades.length > 0 || data.open_positions.length > 0) && (
         <table style={{ marginTop: 12 }}>
           <thead>
@@ -190,7 +186,7 @@ function StaticBacktestChart({ data }: { data: BacktestStockChartResponse }) {
   );
 }
 
-const PB_BENCH_COLORS: Record<string, string> = {
+const ETF_COLORS: Record<string, string> = {
   "MOM30IETF.NS": "#eb6834",
   "NIFTYBEES.NS": "#4a3aa7",
   "JUNIORBEES.NS": "#0d9488",
@@ -198,28 +194,28 @@ const PB_BENCH_COLORS: Record<string, string> = {
   "ALPHAETF.NS": "#be185d",
 };
 
-function PaperBotReplayChart({ rows }: { rows: PaperBotNavRow[] }) {
+function EquityCurveChart({ rows }: { rows: Array<{ date: string; bot_equity: number; benchmarks: Record<string, number> }> }) {
   const ref = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const el = ref.current;
     if (!el || rows.length < 2) return;
     const chart = createChart(el, {
       width: el.clientWidth,
-      height: 240,
+      height: 260,
       layout: { background: { type: ColorType.Solid, color: "#ffffff" }, textColor: "#1c1b18" },
       grid: { vertLines: { color: "#f0efe9" }, horzLines: { color: "#f0efe9" } },
       rightPriceScale: { borderColor: "#e5e4df" },
       timeScale: { borderColor: "#e5e4df" },
     });
-    const bot = chart.addSeries(LineSeries, { color: "#2563eb", lineWidth: 2, title: "Paper Bot" });
+    const bot = chart.addSeries(LineSeries, { color: "#2563eb", lineWidth: 2, title: "Strategy" });
     bot.setData(rows.map((r) => ({ time: r.date as Time, value: r.bot_equity })));
-    for (const sym of Object.keys(PB_BENCH_COLORS)) {
+    for (const sym of Object.keys(ETF_COLORS)) {
       const pts = rows
         .filter((r) => r.benchmarks && r.benchmarks[sym] !== undefined)
         .map((r) => ({ time: r.date as Time, value: r.benchmarks[sym] }));
       if (pts.length >= 2) {
         chart
-          .addSeries(LineSeries, { color: PB_BENCH_COLORS[sym], lineWidth: 1, title: sym.replace(/\.NS$/i, "") })
+          .addSeries(LineSeries, { color: ETF_COLORS[sym], lineWidth: 1, title: sym.replace(/\.NS$/i, "") })
           .setData(pts);
       }
     }
@@ -231,7 +227,7 @@ function PaperBotReplayChart({ rows }: { rows: PaperBotNavRow[] }) {
       chart.remove();
     };
   }, [rows]);
-  return <div ref={ref} style={{ width: "100%", height: 240, marginTop: 10 }} />;
+  return <div ref={ref} style={{ width: "100%", height: 260, marginTop: 10 }} />;
 }
 
 export default function Backtest({ strategies, defaultStrategy }: Props) {
@@ -243,16 +239,14 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
   const [years, setYears] = useState<number>(10);
   const [slots, setSlots] = useState<number>(20);
   const [capital, setCapital] = useState<number>(1000000);
-  const [monthlyAddition, setMonthlyAddition] = useState<number>(100000);
+  const [monthlyAddition, setMonthlyAddition] = useState<number>(0);
+  const [slotSizing, setSlotSizing] = useState<"compounding" | "fixed">("compounding");
+  const [paperBotRules, setPaperBotRules] = useState<boolean>(true);
   const [capTrim, setCapTrim] = useState<boolean>(true);
-  const [topUpWinners, setTopUpWinners] = useState<boolean>(true);
+  const [topUpWinners, setTopUpWinners] = useState<boolean>(false);
 
   const [result, setResult] = useState<BacktestRunResponse | null>(null);
   const [rolling, setRolling] = useState<BacktestRollingResponse | null>(null);
-  const [pbReplay, setPbReplay] = useState<PaperBotBacktestResponse | null>(null);
-  const [pbUniverse, setPbUniverse] = useState<string>("totalmarket");
-  const [pbStrategy, setPbStrategy] = useState<string>("momentum_12m");
-  const [pbMonths, setPbMonths] = useState<number>(12);
   const [selectedStock, setSelectedStock] = useState<BacktestStockChartResponse | null>(null);
   const [sortKey, setSortKey] = useState<SortKey>("total_pnl");
   const [sortAsc, setSortAsc] = useState<boolean>(false);
@@ -301,28 +295,6 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
     strategies.find((s) => s.key === selectedStrategy)?.name ||
     selectedStrategy;
 
-  const handlePaperBotReplay = async () => {
-    setLoading("pbreplay");
-    setError(null);
-    try {
-      const res = await api.paperBotBacktest({
-        months: pbMonths,
-        universe: pbUniverse,
-        strategy: pbStrategy,
-        initial_capital: capital,
-        slot_size: Math.max(5000, Math.round(capital / Math.max(1, slots))),
-        max_slots: slots,
-        max_new_buys_per_day: 5,
-        max_deployed_pct: 1.0,
-      });
-      setPbReplay(res);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(null);
-    }
-  };
-
   const handleRun = async () => {
     setLoading("run");
     setError(null);
@@ -341,6 +313,8 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
         trim_above_pct: capTrim ? 0.10 : null,
         trim_to_pct: 0.07,
         top_up_winners: topUpWinners,
+        slot_sizing: slotSizing,
+        paper_bot_rules: paperBotRules,
       });
       setResult(res);
     } catch (err) {
@@ -361,12 +335,14 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
         years: Math.max(years, 5),
         n_slots: slots,
         capital,
-        monthly_addition: monthlyAddition,
+        monthly_addition: monthlyAddition || 100000,
         window_months: 36,
         n_windows: 24,
         trim_above_pct: capTrim ? 0.10 : null,
         trim_to_pct: 0.07,
         top_up_winners: topUpWinners,
+        slot_sizing: slotSizing,
+        paper_bot_rules: paperBotRules,
       });
       setRolling(res);
     } catch (err) {
@@ -391,17 +367,17 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
   };
 
   const buildMarkdownSummary = (r: BacktestRunResponse): string => {
-    const cxLabel = r.mode === "tranche" ? "XIRR" : "CAGR";
-    const cxVal = r.mode === "tranche" ? r.xirr_pct : r.cagr_pct;
+    const cxLabel = r.monthly_addition && r.monthly_addition > 0 ? "XIRR" : "CAGR";
+    const cxVal = r.monthly_addition && r.monthly_addition > 0 ? r.xirr_pct : r.cagr_pct;
     const sorted = [...r.per_stock].sort((a, b) => b.total_pnl - a.total_pnl);
     const top = sorted.slice(0, 10);
     const bot = sorted.slice(-10).reverse();
     const lines = [
-      `Backtest: ${r.strategy} (${r.mode}, ${r.start_date} -> ${r.end_date})`,
+      `Backtest: ${r.strategy} (${r.slot_sizing || "compounding"}, paper_bot_rules=${r.paper_bot_rules ? "on" : "off"}, ${r.start_date} -> ${r.end_date})`,
       `Universe: ${r.universe_size} stocks (${r.universe_source}), ${r.slots_used} slots, skipped ${r.skipped_symbols}`,
-      `Return: ${fmtPct(r.total_return_pct)} | ${cxLabel}: ${fmtPct(cxVal)} | MaxDD: ${fmtPct(r.max_drawdown_pct)} | Sharpe: ${r.sharpe !== null ? r.sharpe.toFixed(2) : "—"}`,
-      `Win Rate: ${fmtPct(r.win_rate)} | PF: ${r.profit_factor !== null ? r.profit_factor.toFixed(2) : "—"} | Avg Cash: ${fmtPct(r.avg_cash_pct)} | Round-trips: ${r.round_trips} | Avg Bars: ${r.avg_bars_held.toFixed(1)} | Costs: ${fmtInr(r.total_costs)}`,
-      `Capital: contributed ${fmtInr(r.total_contributed)} -> final ${fmtInr(r.final_equity)} | Open positions: ${r.open_positions}`,
+      `Return: ${fmtPct(r.total_return_pct)} | After-Tax: ${fmtPct(r.after_tax_return_pct)} (Tax ${fmtInr(r.est_tax_total)}) | ${cxLabel}: ${fmtPct(cxVal)} | MaxDD: ${fmtPct(r.max_drawdown_pct)} | Sharpe: ${r.sharpe !== null ? r.sharpe.toFixed(2) : "—"}`,
+      `Win Rate: ${fmtPct(r.win_rate)} | PF: ${r.profit_factor !== null ? r.profit_factor.toFixed(2) : "—"} | Avg Cash: ${fmtPct(r.avg_cash_pct)} | Round-trips: ${r.round_trips} | Costs: ${fmtInr(r.total_costs)}`,
+      `Capital: contributed ${fmtInr(r.total_contributed)} -> final ${fmtInr(r.final_equity)} | Open: ${r.open_positions} | Top 5 Share: ${r.top5_share_pct ?? "—"}%`,
       `Benchmarks: Nifty 50 ${fmtPct(r.benchmark_return_pct)} (CAGR ${fmtPct(r.benchmark_cagr_pct)}, Matched XIRR ${fmtPct(r.benchmark_xirr_pct)}) | EW B&H ${fmtPct(r.ew_bh_return_pct)}`,
       "",
       "Top 10 Winners:",
@@ -419,7 +395,7 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      setTimeout(() => setCopied(false), 1800);
     } catch {
       const ta = document.createElement("textarea");
       ta.value = text;
@@ -428,12 +404,11 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
       document.execCommand("copy");
       document.body.removeChild(ta);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      setTimeout(() => setCopied(false), 1800);
     }
   };
 
   const handleExportJson = async () => {
-    if (!result) return;
     setLoading("export");
     setError(null);
     try {
@@ -442,8 +417,10 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `backtest_${result.strategy}_${result.mode}_${result.end_date}.json`;
+      a.download = `backtest_${result?.strategy || "run"}_${result?.end_date || "latest"}.json`;
+      document.body.appendChild(a);
       a.click();
+      document.body.removeChild(a);
       URL.revokeObjectURL(url);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -452,11 +429,12 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
     }
   };
 
-  const toggleSort = (key: SortKey) => {
-    if (sortKey === key) setSortAsc((v) => !v);
-    else {
-      setSortKey(key);
-      setSortAsc(key === "symbol");
+  const toggleSort = (k: SortKey) => {
+    if (sortKey === k) {
+      setSortAsc((v) => !v);
+    } else {
+      setSortKey(k);
+      setSortAsc(k === "symbol");
     }
   };
 
@@ -475,16 +453,14 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
   }, [result, search, sortKey, sortAsc]);
 
   const nifty200Info = universes.find((u) => u.key === "nifty200");
+  const fixedSlotSize = slots > 0 ? Math.round(capital / slots) : 0;
 
   return (
     <div>
       <div className="card">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
           <h3 style={{ margin: 0 }}>
-            Portfolio Backtest —{" "}
-            <span style={{ color: "var(--sma20)" }}>
-              {selectedStrategyLabel}
-            </span>
+            Backtest — <span style={{ color: "var(--sma20)" }}>{selectedStrategyLabel}</span>
           </h3>
           {nifty200Info && !nifty200Info.available && (
             <button type="button" onClick={handleFetchNifty200} disabled={loading !== null}>
@@ -493,7 +469,8 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
           )}
         </div>
         <p className="muted" style={{ marginTop: 4, marginBottom: 10 }}>
-          Unified deployment: <strong>target per stock = current portfolio value / slots</strong>. Adds monthly cash first, fills empty slots, tops up winners below target (never averages down), trims positions &gt;10% to 7%, and tracks a deposit-proof <strong>NAV per unit</strong>.
+          Strictly causal portfolio simulator (day <em>t</em> close → day <em>t+1</em> open) with unitized{" "}
+          <strong>NAV per unit</strong>, loss-offsetting STCG/LTCG tax estimate, <strong>5-ETF race curve</strong>, and clickable stock charts.
         </p>
 
         <div className="toolbar">
@@ -501,9 +478,7 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
             Universe{" "}
             <select value={universe} onChange={(e) => setUniverse(e.target.value)}>
               {universes.map((u) => (
-                <option key={u.key} value={u.key}>
-                  {u.label}
-                </option>
+                <option key={u.key} value={u.key}>{u.label}</option>
               ))}
             </select>
           </label>
@@ -518,7 +493,7 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
           <label className="muted">
             Years{" "}
             <select value={years} onChange={(e) => setYears(Number(e.target.value))}>
-              {[2, 3, 5, 10].map((y) => (
+              {[1, 2, 3, 5, 10].map((y) => (
                 <option key={y} value={y}>{y}Y</option>
               ))}
             </select>
@@ -534,9 +509,20 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
         </div>
 
         <div className="toolbar">
+          <label className="muted">
+            Slot Sizing{" "}
+            <select value={slotSizing} onChange={(e) => setSlotSizing(e.target.value as "compounding" | "fixed")}>
+              <option value="compounding">Compounding (equity / slots)</option>
+              <option value="fixed">Fixed slot ({fmtInr(fixedSlotSize)} — Paper Bot)</option>
+            </select>
+          </label>
+          <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+            <input type="checkbox" checked={paperBotRules} onChange={(e) => setPaperBotRules(e.target.checked)} />
+            Paper Bot rules (≥₹10Cr, 0.8× high, 6M&gt;0, no LC, daily SMA200, max 5/day)
+          </label>
           <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
             <input type="checkbox" checked={topUpWinners} onChange={(e) => setTopUpWinners(e.target.checked)} />
-            Top up winners below target
+            Top up winners
           </label>
           <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
             <input type="checkbox" checked={capTrim} onChange={(e) => setCapTrim(e.target.checked)} />
@@ -583,172 +569,6 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
             {loading === "rolling" ? "Running 24×3Y..." : "Rolling Variance (24×3Y)"}
           </button>
         </div>
-      </div>
-
-      <div className="card">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-          <div>
-            <h3 style={{ margin: 0 }}>Test Paper Bot Daily Screener (Causal Replay)</h3>
-            <p className="muted" style={{ margin: "2px 0 0", fontSize: 12 }}>
-              Re-runs the exact Paper Bot daily rules across your cached universe (day <em>t</em> close → day <em>t+1</em> open,{" "}
-              <code>avg val ≥ ₹10 Cr</code>, <code>0.80× high</code>, <code>no_lc_10d</code>, 4/8 ATR stops, 20% STCG) vs. all 5 ETFs.
-            </p>
-          </div>
-          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            <select value={pbStrategy} onChange={(e) => setPbStrategy(e.target.value)} aria-label="Replay strategy">
-              <option value="momentum_12m">12M Relative Momentum (Paper Bot Default)</option>
-              {strategies.filter((s) => s.key !== "momentum_12m").length > 0 && (
-                <optgroup label="Saved & Built-in Strategies">
-                  {strategies
-                    .filter((s) => s.key !== "momentum_12m")
-                    .map((s) => (
-                      <option key={s.key} value={s.key}>{s.name}</option>
-                    ))}
-                </optgroup>
-              )}
-            </select>
-            <select value={pbUniverse} onChange={(e) => setPbUniverse(e.target.value)}>
-              {universes.length > 0 ? (
-                universes.map((u) => (
-                  <option key={u.key} value={u.key}>{u.label}</option>
-                ))
-              ) : (
-                <>
-                  <option value="totalmarket">Nifty Total Market + Extras (751)</option>
-                  <option value="nifty200">Nifty 200 + Extras (202)</option>
-                  <option value="default30">30-Stock List + Extras (32)</option>
-                </>
-              )}
-            </select>
-            <select value={pbMonths} onChange={(e) => setPbMonths(Number(e.target.value))}>
-              <option value={1}>Last 1M</option>
-              <option value={3}>Last 3M</option>
-              <option value={6}>Last 6M</option>
-              <option value={12}>Last 1Y</option>
-            </select>
-            <button type="button" onClick={handlePaperBotReplay} disabled={loading !== null}>
-              {loading === "pbreplay" ? "Replaying..." : "Replay Paper Bot"}
-            </button>
-          </div>
-        </div>
-
-        {pbReplay && (
-          <div style={{ marginTop: 12 }}>
-            <div className="tiles">
-              <div className="tile">
-                <div className="tile-label">Final Equity</div>
-                <div className="tile-val">{fmtInr(pbReplay.final_equity)}</div>
-                <div style={{ fontSize: 12, color: pbReplay.total_return_pct >= 0 ? "var(--good)" : "var(--critical)", fontWeight: 600 }}>
-                  {fmtPct(pbReplay.total_return_pct)}
-                </div>
-              </div>
-              <div className="tile">
-                <div className="tile-label">After-Tax Equity</div>
-                <div className="tile-val">{fmtInr(pbReplay.after_tax_equity)}</div>
-                <div className="muted" style={{ fontSize: 12 }}>{fmtPct(pbReplay.after_tax_return_pct)} · Tax {fmtInr(pbReplay.est_tax_total)}</div>
-              </div>
-              <div className="tile">
-                <div className="tile-label">Max Drawdown</div>
-                <div className="tile-val" style={{ color: "var(--critical)" }}>{fmtPct(pbReplay.max_drawdown_pct)}</div>
-                <div className="muted" style={{ fontSize: 12 }}>{pbReplay.start_date} → {pbReplay.end_date} ({pbReplay.trading_days}d)</div>
-              </div>
-              <div className="tile">
-                <div className="tile-label">Activity / Win%</div>
-                <div className="tile-val">{pbReplay.buys}B / {pbReplay.sells}S / {pbReplay.trims}T</div>
-                <div className="muted" style={{ fontSize: 12 }}>Win {fmtPct(pbReplay.win_rate_pct)} · Open {pbReplay.open_positions} · Costs {fmtInr(pbReplay.total_costs)}</div>
-              </div>
-            </div>
-
-            <table style={{ marginTop: 10 }}>
-              <thead>
-                <tr>
-                  <th>Benchmark ETF</th>
-                  <th>Value</th>
-                  <th>Return %</th>
-                  <th>Bot vs ETF</th>
-                </tr>
-              </thead>
-              <tbody>
-                {pbReplay.benchmarks.map((b) => {
-                  const diff = pbReplay.total_return_pct - b.return_pct;
-                  return (
-                    <tr key={b.symbol}>
-                      <td><span style={{ color: PB_BENCH_COLORS[b.symbol] || "#71717a" }}>●</span> {b.symbol.replace(/\.NS$/i, "")}</td>
-                      <td>{fmtInr(b.value)}</td>
-                      <td style={{ color: b.return_pct >= 0 ? "var(--good)" : "var(--critical)" }}>{fmtPct(b.return_pct)}</td>
-                      <td style={{ color: diff >= 0 ? "var(--good)" : "var(--critical)", fontWeight: 600 }}>{fmtPct(diff)}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-
-            <PaperBotReplayChart rows={pbReplay.nav_history} />
-
-            {pbReplay.top_winners && pbReplay.top_winners.length > 0 && (
-              <div style={{ marginTop: 12 }}>
-                <div style={{ fontSize: 12, marginBottom: 6 }}>
-                  <strong>Trade Attribution</strong>
-                  {pbReplay.top5_share_pct !== null && pbReplay.top5_share_pct !== undefined && (
-                    <span className="muted"> · Top 5 share of net gain: <strong>{pbReplay.top5_share_pct.toFixed(1)}%</strong></span>
-                  )}
-                </div>
-                <div className="grid-2" style={{ gap: 10 }}>
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Top Winners</th>
-                        <th>PnL ₹</th>
-                        <th>Exits</th>
-                        <th>Status</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {pbReplay.top_winners.map((r) => (
-                        <tr key={`w-${r.symbol}`}>
-                          <td>{r.symbol.replace(/\.NS$/i, "")}</td>
-                          <td style={{ color: r.total_pnl >= 0 ? "var(--good)" : "var(--critical)", fontWeight: 600 }}>
-                            {fmtInr(r.total_pnl)}
-                          </td>
-                          <td>{r.trades}</td>
-                          <td className="muted">{r.status}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  {pbReplay.bottom_losers && pbReplay.bottom_losers.length > 0 && (
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>Bottom Losers</th>
-                          <th>PnL ₹</th>
-                          <th>Exits</th>
-                          <th>Status</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {pbReplay.bottom_losers.map((r) => (
-                          <tr key={`l-${r.symbol}`}>
-                            <td>{r.symbol.replace(/\.NS$/i, "")}</td>
-                            <td style={{ color: r.total_pnl >= 0 ? "var(--good)" : "var(--critical)", fontWeight: 600 }}>
-                              {fmtInr(r.total_pnl)}
-                            </td>
-                            <td>{r.trades}</td>
-                            <td className="muted">{r.status}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  )}
-                </div>
-              </div>
-            )}
-
-            <p className="muted" style={{ fontSize: 11, marginTop: 8, marginBottom: 0 }}>
-              {pbReplay.bias_note} ({pbReplay.universe_size} stocks from {pbReplay.universe_source})
-            </p>
-          </div>
-        )}
       </div>
 
       {error && <div className="error-box">{error}</div>}
@@ -800,8 +620,13 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
                   Results: {result.strategy} ({result.start_date} → {result.end_date})
                 </h3>
                 <span className="muted">
-                  {result.universe_size} stocks from {result.universe_source} · {result.slots_used} slots
+                  {result.universe_size} stocks from {result.universe_source} · {result.slots_used} slots ·{" "}
+                  {result.slot_sizing === "fixed" ? "fixed slot" : "compounding"} ·{" "}
+                  {result.paper_bot_rules ? "Paper Bot rules ON" : "raw strategy"}
                   {result.skipped_symbols > 0 ? ` · ${result.skipped_symbols} skipped (<260 bars)` : ""}
+                  {result.top5_share_pct !== null && result.top5_share_pct !== undefined
+                    ? ` · Top 5 share: ${fmtPct(result.top5_share_pct)}`
+                    : ""}
                 </span>
               </div>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -816,13 +641,23 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
 
             <div className="tiles">
               <div className="tile">
-                <div className="tile-label">Total Return</div>
-                <div className="tile-val" style={{ color: result.total_return_pct >= 0 ? "var(--good)" : "var(--critical)" }}>
+                <div className="tile-label">Final Equity / Return</div>
+                <div className="tile-val">{fmtInr(result.final_equity)}</div>
+                <div style={{ fontSize: 12, color: result.total_return_pct >= 0 ? "var(--good)" : "var(--critical)", fontWeight: 600 }}>
                   {fmtPct(result.total_return_pct)}
                 </div>
               </div>
               <div className="tile">
-                <div className="tile-label">XIRR (NAV: {result.nav_end !== undefined ? result.nav_end.toFixed(1) : "—"})</div>
+                <div className="tile-label">After-Tax Equity (Est.)</div>
+                <div className="tile-val">{fmtInr(result.after_tax_equity)}</div>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  {fmtPct(result.after_tax_return_pct)} · Tax {fmtInr(result.est_tax_total)}
+                </div>
+              </div>
+              <div className="tile">
+                <div className="tile-label">
+                  {result.monthly_addition && result.monthly_addition > 0 ? "XIRR" : "CAGR"} (NAV: {result.nav_end !== undefined ? result.nav_end.toFixed(1) : "—"})
+                </div>
                 <div className="tile-val">{fmtPct(result.xirr_pct ?? result.cagr_pct)}</div>
               </div>
               <div className="tile">
@@ -844,21 +679,61 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
                 <div className="tile-val">{fmtPct(result.avg_cash_pct)}</div>
               </div>
               <div className="tile">
-                <div className="tile-label">Round-Trips</div>
+                <div className="tile-label">Trades / Costs</div>
                 <div className="tile-val">{result.round_trips}</div>
-              </div>
-              <div className="tile">
-                <div className="tile-label">Costs Paid</div>
-                <div className="tile-val">{fmtInr(result.total_costs)}</div>
+                <div className="muted" style={{ fontSize: 12 }}>{fmtInr(result.total_costs)} · {result.open_positions} open</div>
               </div>
             </div>
 
-            <div className="muted">
+            <div className="muted" style={{ marginTop: 6 }}>
               <strong>Benchmarks:</strong> Nifty 50 return {fmtPct(result.benchmark_return_pct)} (CAGR{" "}
               {fmtPct(result.benchmark_cagr_pct)}, Matched XIRR {fmtPct(result.benchmark_xirr_pct)}) · Equal-weight B&amp;H{" "}
               {fmtPct(result.ew_bh_return_pct)}
             </div>
-            <div className="muted" style={{ color: "#8a5a00", marginTop: 4 }}>
+
+            {result.benchmarks_summary && result.benchmarks_summary.length > 0 && (
+              <div style={{ marginTop: 12 }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Benchmark ETF</th>
+                      <th>Start</th>
+                      <th>Value</th>
+                      <th>Return %</th>
+                      <th>Strategy vs ETF</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {result.benchmarks_summary.map((b) => {
+                      const diff = b.partial_history ? null : result.total_return_pct - b.return_pct;
+                      return (
+                        <tr key={b.symbol}>
+                          <td>
+                            <span style={{ color: ETF_COLORS[b.symbol] || "#71717a" }}>●</span>{" "}
+                            {b.symbol.replace(/\.NS$/i, "")}
+                          </td>
+                          <td className="muted" style={{ fontSize: 12 }}>
+                            {b.start_date}
+                            {b.partial_history && <span className="badge warning" style={{ marginLeft: 6 }}>partial</span>}
+                          </td>
+                          <td>{fmtInr(b.value)}</td>
+                          <td style={{ color: b.return_pct >= 0 ? "var(--good)" : "var(--critical)" }}>{fmtPct(b.return_pct)}</td>
+                          <td style={{ color: diff === null ? undefined : diff >= 0 ? "var(--good)" : "var(--critical)", fontWeight: 600 }}>
+                            {diff === null ? "—" : fmtPct(diff)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {result.nav_history && result.nav_history.length >= 2 && (
+              <EquityCurveChart rows={result.nav_history} />
+            )}
+
+            <div className="muted" style={{ color: "#8a5a00", marginTop: 8 }}>
               ⚠ {result.survivorship_warning}
             </div>
           </div>

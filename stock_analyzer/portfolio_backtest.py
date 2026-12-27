@@ -59,6 +59,49 @@ class _Pos:
     trail_stop: float
 
 
+BENCHMARK_ETFS: tuple[str, ...] = (
+    "MOM30IETF.NS",
+    "NIFTYBEES.NS",
+    "JUNIORBEES.NS",
+    "MIDSMALL.NS",
+    "ALPHAETF.NS",
+)
+
+
+def _load_cached_etf(symbol: str) -> Optional[pd.DataFrame]:
+    pq, pkl, _ = _cache_paths(symbol)
+    for path in (pq, pkl):
+        if path.exists():
+            try:
+                return pd.read_parquet(path) if path.suffix == ".parquet" else pd.read_pickle(path)
+            except Exception:
+                continue
+    return None
+
+
+def _estimate_net_tax(trades: list[dict[str, Any]], stcg_rate: float = 0.20, ltcg_rate: float = 0.125) -> float:
+    """Indian capital-gains tax with proper cross-bucket loss offsetting (net gains only)."""
+    net_stcg = 0.0
+    net_ltcg = 0.0
+    for t in trades:
+        pnl = float(t.get("pnl", 0.0))
+        try:
+            hd = (pd.Timestamp(t["exit_date"]) - pd.Timestamp(t["entry_date"])).days
+        except Exception:
+            hd = 0
+        if hd >= 365:
+            net_ltcg += pnl
+        else:
+            net_stcg += pnl
+    if net_stcg < 0 < net_ltcg:
+        net_ltcg = max(0.0, net_ltcg + net_stcg)
+        net_stcg = 0.0
+    elif net_ltcg < 0 < net_stcg:
+        net_stcg = max(0.0, net_stcg + net_ltcg)
+        net_ltcg = 0.0
+    return round(max(0.0, net_stcg) * stcg_rate + max(0.0, net_ltcg) * ltcg_rate, 2)
+
+
 def _prep_stock_frame(df: pd.DataFrame) -> pd.DataFrame:
     """Compute strictly causal daily indicators needed by all portfolio strategies."""
     out = df.copy().sort_index()
@@ -77,6 +120,13 @@ def _prep_stock_frame(df: pd.DataFrame) -> pd.DataFrame:
     out["rvol_252"] = log_ret.rolling(252, min_periods=200).std() * np.sqrt(252.0)
     out["vol_adj_252"] = out["ret_252"] / out["rvol_252"].replace(0.0, np.nan)
     out["prox_52w"] = close / out["high_252"].replace(0.0, np.nan)
+    prev_c = close.shift(1)
+    ret1 = close / prev_c - 1.0
+    span = (high - out["low"]).abs()
+    is_lc = (span <= 1e-6 * close) & (ret1 <= -0.045)
+    out["lc_today"] = is_lc.fillna(False).astype(bool)
+    out["lc_10d"] = is_lc.rolling(10, min_periods=1).max().fillna(0).astype(bool)
+    out["avg_val_20_cr"] = (close * out["volume"]).rolling(20, min_periods=20).mean() / 1e7
 
     if "bench_close" in out.columns and out["bench_close"].notna().any():
         bc = out["bench_close"]
@@ -130,8 +180,10 @@ def monthly_deploy_plan(
     candidates: list[str],
     slots: int = 20,
     top_up_winners: bool = True,
+    fixed_target: Optional[float] = None,
+    max_new_buys: Optional[int] = None,
 ) -> list[tuple[str, float, str]]:
-    """Allocate cash dynamically from current equity: target = equity / slots.
+    """Allocate cash dynamically from current equity (or fixed_target when slot_sizing='fixed').
 
     Returns list of (symbol, amount, action) where action is 'buy' or 'top_up'.
     1. Fill empty slots with ranked qualifying unheld stocks (skip if amt < 0.5 * target).
@@ -140,18 +192,22 @@ def monthly_deploy_plan(
     """
     if slots <= 0 or equity <= 0 or cash <= 0:
         return []
-    target = equity / slots
+    target = float(fixed_target) if (fixed_target is not None and fixed_target > 0) else (equity / slots)
     rem = float(cash)
     free = max(0, slots - len(held_rows))
     orders: list[tuple[str, float, str]] = []
+    buys_queued = 0
 
     for sym in candidates:
         amt = min(target, rem)
         if free == 0 or amt < 0.5 * target:
             break
+        if max_new_buys is not None and buys_queued >= max_new_buys:
+            break
         orders.append((sym, amt, "buy"))
         rem -= amt
         free -= 1
+        buys_queued += 1
 
     if top_up_winners and rem >= 0.25 * target:
         for p in held_rows:
@@ -184,6 +240,14 @@ def run_portfolio_backtest(
     trim_above_pct: Optional[float] = 0.10,
     trim_to_pct: float = 0.07,
     top_up_winners: bool = True,
+    slot_sizing: str = "compounding",
+    paper_bot_rules: bool = False,
+    min_avg_value_cr: float = 10.0,
+    near_high_pct: float = 0.80,
+    max_new_buys_per_day: int = 5,
+    stcg_tax_rate: float = 0.20,
+    ltcg_tax_rate: float = 0.125,
+    include_etfs: bool = False,
     strategy_obj: Optional[Strategy] = None,
     include_details: bool = False,
     _prepped_override: Optional[dict[str, pd.DataFrame]] = None,
@@ -201,6 +265,8 @@ def run_portfolio_backtest(
         raise ValueError(f"Unknown strategy '{strategy}'. Valid: {PORTFOLIO_STRATEGIES}")
     if mode not in ("unified", "fixed", "tranche"):
         raise ValueError("mode must be 'unified', 'fixed', or 'tranche'")
+    if slot_sizing not in ("compounding", "fixed"):
+        raise ValueError("slot_sizing must be 'compounding' or 'fixed'")
     if not universe_dfs:
         raise ValueError("universe_dfs cannot be empty")
 
@@ -459,12 +525,14 @@ def run_portfolio_backtest(
         )
 
     # Pre-extract C-speed numpy arrays for each symbol (50-100x faster than df.iloc[idx] in the loop)
-    _num_cols = ("open", "close", "atr_20", "sma_50", "sma_100", "sma_200", "ret_126", "ret_252", "rs_126", "rs_252", "high_252", "rvol_20", "rvol_252", "vol_adj_252", "prox_52w")
+    _num_cols = ("open", "close", "atr_20", "sma_50", "sma_100", "sma_200", "ret_126", "ret_252", "rs_126", "rs_252", "high_252", "rvol_20", "rvol_252", "vol_adj_252", "prox_52w", "avg_val_20_cr")
     sym_list = list(aligned.keys())
     n_days = len(all_dates)
     arr: dict[str, dict[str, np.ndarray]] = {col: {} for col in _num_cols}
     arr_ent: dict[str, np.ndarray] = {}
     arr_ex: dict[str, np.ndarray] = {}
+    arr_lc10: dict[str, np.ndarray] = {}
+    arr_lct: dict[str, np.ndarray] = {}
     nan_arr = np.full(n_days, np.nan, dtype=float)
     false_arr = np.zeros(n_days, dtype=bool)
     for sym, df in aligned.items():
@@ -472,6 +540,8 @@ def run_portfolio_backtest(
             arr[col][sym] = df[col].to_numpy(dtype=float, na_value=np.nan) if col in df.columns else nan_arr
         arr_ent[sym] = df["_strat_entry"].to_numpy(dtype=bool, na_value=False) if "_strat_entry" in df.columns else false_arr
         arr_ex[sym] = df["_strat_exit"].to_numpy(dtype=bool, na_value=False) if "_strat_exit" in df.columns else false_arr
+        arr_lc10[sym] = df["lc_10d"].fillna(False).to_numpy(dtype=bool) if "lc_10d" in df.columns else false_arr
+        arr_lct[sym] = df["lc_today"].fillna(False).to_numpy(dtype=bool) if "lc_today" in df.columns else false_arr
     arr_open = arr["open"]
     arr_close = arr["close"]
     arr_atr = arr["atr_20"]
@@ -485,6 +555,7 @@ def run_portfolio_backtest(
     arr_h252 = arr["high_252"]
     arr_rv20 = arr["rvol_20"]
     arr_rv252 = arr["rvol_252"]
+    arr_val = arr["avg_val_20_cr"]
     bc_arr = bench_close.to_numpy(dtype=float, na_value=np.nan) if bench_close is not None else None
     bs_arr = bench_sma.to_numpy(dtype=float, na_value=np.nan) if bench_sma is not None else None
     date_strs = [ts.date().isoformat() for ts in all_dates]
@@ -525,6 +596,8 @@ def run_portfolio_backtest(
                 continue
             if action == "top_up" and sym not in positions:
                 continue
+            if paper_bot_rules and action == "buy" and arr_lct[sym][idx]:
+                continue
             op = arr_open[sym][idx]
             if _isf(op) and op > 0:
                 av = arr_atr[sym][idx]
@@ -543,12 +616,13 @@ def run_portfolio_backtest(
         # 3. Determine calendar rebalance flags
         is_month_start = (idx == 0) or (ts.year != all_dates[idx - 1].year) or (ts.month != all_dates[idx - 1].month)
         is_quarter_start = (idx == 0) or (ts.year != all_dates[idx - 1].year) or (ts.quarter != all_dates[idx - 1].quarter)
-        if params["rebal"] == "daily":
+        if paper_bot_rules or params["rebal"] == "daily":
             is_rebal = True
         elif params["rebal"] == "month":
             is_rebal = is_month_start
         else:
             is_rebal = is_quarter_start
+        is_rank_rebal = is_month_start if params["rebal"] in ("daily", "month") else is_quarter_start
 
         # Market filter check
         bc_val = float(bc_arr[idx]) if (bc_arr is not None and _isf(bc_arr[idx])) else None
@@ -626,8 +700,10 @@ def run_portfolio_backtest(
 
                 if strategy in ("momentum_12m", "momentum_12m_mkt", "momentum_12m_mkt_entry", "momentum_12m_mkt_entry_buf3"):
                     exit_mult = float(params.get("sma_exit_mult", 1.0))
-                    if rk > exit_rank or (_isf(c) and _isf(s200) and c < exit_mult * s200):
-                        pending_sells[sym] = "rank_or_sma200"
+                    below_sma = _isf(c) and _isf(s200) and c < exit_mult * s200
+                    rank_fail = is_rank_rebal and rk > exit_rank
+                    if rank_fail or below_sma:
+                        pending_sells[sym] = "below_sma200" if below_sma else f"rank_exit (#{rk})"
                     elif params.get("mkt_exit", False) and mkt_exit:
                         pending_sells[sym] = "market_filter"
                 elif strategy == "high_52w":
@@ -640,14 +716,19 @@ def run_portfolio_backtest(
                     if (_isf(rs126) and rs126 < 0) or mkt_exit:
                         pending_sells[sym] = "rs_or_market_filter"
                 elif strategy == "vol_adj_momentum":
-                    if rk > exit_rank or (_isf(c) and _isf(s200) and c < s200):
-                        pending_sells[sym] = "rank_or_sma200"
+                    below_sma = _isf(c) and _isf(s200) and c < s200
+                    if (is_rank_rebal and rk > exit_rank) or below_sma:
+                        pending_sells[sym] = "below_sma200" if below_sma else f"rank_exit (#{rk})"
                 elif strategy == "low_vol_momentum":
                     rv = arr_rv252[sym][idx]
                     if (_isf(rv) and rv > rvol_p50) or (_isf(c) and _isf(s200) and c < s200):
                         pending_sells[sym] = "vol_or_sma200"
 
             def _passes_entry(sym: str) -> bool:
+                if paper_bot_rules:
+                    av20 = arr_val[sym][idx]
+                    if arr_lc10[sym][idx] or (not _isf(av20)) or av20 < min_avg_value_cr:
+                        return False
                 if is_custom_obj:
                     return bool(arr_ent[sym][idx]) and not bool(arr_ex[sym][idx])
                 c = arr_close[sym][idx]
@@ -655,7 +736,14 @@ def run_portfolio_backtest(
                 if strategy in ("momentum_12m", "momentum_12m_mkt", "momentum_12m_mkt_entry", "momentum_12m_mkt_entry_buf3"):
                     r252 = arr_r252[sym][idx]
                     rs252 = arr_rs252[sym][idx]
-                    return bool(_isf(r252) and r252 > 0 and _isf(rs252) and rs252 > 0 and _isf(c) and _isf(s200) and c > s200)
+                    base_ok = bool(_isf(r252) and r252 > 0 and _isf(rs252) and rs252 > 0 and _isf(c) and _isf(s200) and c > s200)
+                    if not base_ok:
+                        return False
+                    if paper_bot_rules:
+                        h252 = arr_h252[sym][idx]
+                        r126 = arr_r126[sym][idx]
+                        return bool(_isf(h252) and c >= near_high_pct * h252 and _isf(r126) and r126 > 0)
+                    return True
                 if strategy == "high_52w":
                     h252 = arr_h252[sym][idx]
                     rs126 = arr_rs126[sym][idx]
@@ -717,6 +805,7 @@ def run_portfolio_backtest(
                             "passes_entry": _passes_entry(sym),
                         }
                     )
+                fixed_tgt = (eff_initial / eff_slots) if (slot_sizing == "fixed" and eff_initial > 0 and eff_slots > 0) else None
                 orders = monthly_deploy_plan(
                     cash=cash,
                     equity=est_eq,
@@ -724,6 +813,8 @@ def run_portfolio_backtest(
                     candidates=candidates,
                     slots=eff_slots,
                     top_up_winners=top_up_winners,
+                    fixed_target=fixed_tgt,
+                    max_new_buys=(max_new_buys_per_day if paper_bot_rules else None),
                 )
                 for sym, amt, action in orders:
                     pending_buys.append((sym, amt, float(params["init_atr"]), action))
@@ -874,9 +965,18 @@ def run_portfolio_backtest(
         )
     per_stock.sort(key=lambda r: r["total_pnl"], reverse=True)
 
+    est_tax_total = _estimate_net_tax(trades, stcg_tax_rate, ltcg_tax_rate)
+    after_tax_eq = final_eq - est_tax_total
+    after_tax_ret_pct = ((after_tax_eq / base) - 1.0) * 100.0 if base > 0 else 0.0
+    net_gain = final_eq - base
+    top5_sum = sum(r["total_pnl"] for r in per_stock[:5])
+    top5_share_pct = round((top5_sum / net_gain) * 100.0, 1) if net_gain > 0 else None
+
     result = {
         "strategy": strategy_label,
         "mode": mode,
+        "slot_sizing": slot_sizing,
+        "paper_bot_rules": bool(paper_bot_rules),
         "universe_size": len(prepped),
         "slots_used": eff_slots,
         "start_date": all_dates[0].date().isoformat(),
@@ -886,6 +986,10 @@ def run_portfolio_backtest(
         "initial_capital": round(eff_initial, 2),
         "monthly_addition": round(eff_monthly, 2),
         "final_equity": round(final_eq, 2),
+        "after_tax_equity": round(after_tax_eq, 2),
+        "after_tax_return_pct": round(after_tax_ret_pct, 2),
+        "est_tax_total": round(est_tax_total, 2),
+        "top5_share_pct": top5_share_pct,
         "nav_end": round(nav_end, 2),
         "total_return_pct": round(total_ret_pct, 2),
         "cagr_pct": round(cagr_pct, 2) if cagr_pct is not None else None,
@@ -908,6 +1012,63 @@ def run_portfolio_backtest(
             "Use historical Nifty 200/500 constituents before trusting headline CAGR (survivorship bias can add +10-13%/yr)."
         ),
     }
+    if include_etfs:
+        etf_series: dict[str, np.ndarray] = {}
+        etf_starts: dict[str, int] = {}
+        for etf in BENCHMARK_ETFS:
+            edf = _load_cached_etf(etf)
+            if edf is None or edf.empty or "close" not in edf.columns:
+                continue
+            aligned_c = edf["close"].sort_index().reindex(all_dates).ffill().to_numpy(dtype=float, na_value=np.nan)
+            valid = np.flatnonzero(np.isfinite(aligned_c))
+            if len(valid) < 2:
+                continue
+            etf_series[etf] = aligned_c
+            etf_starts[etf] = int(valid[0])
+
+        # Track each ETF's value using identical deposit schedule (normalized from eff_initial at start_idx if partial)
+        etf_units: dict[str, float] = {etf: 0.0 for etf in etf_series}
+        etf_contrib: dict[str, float] = {etf: 0.0 for etf in etf_series}
+        nav_history: list[dict[str, Any]] = []
+        for idx, (d_str, eq_v) in enumerate(equity_curve):
+            ts = all_dates[idx]
+            is_m = (idx == 0) or (ts.year != all_dates[idx - 1].year) or (ts.month != all_dates[idx - 1].month)
+            b_row: dict[str, float] = {}
+            for etf, arr_e in etf_series.items():
+                px = arr_e[idx]
+                if not np.isfinite(px) or px <= 0:
+                    continue
+                if etf_units[etf] == 0.0:
+                    seed = eff_initial if eff_initial > 0 else eff_monthly
+                    etf_units[etf] = seed / float(px)
+                    etf_contrib[etf] = seed
+                elif eff_monthly > 0 and is_m and idx > etf_starts[etf]:
+                    etf_units[etf] += eff_monthly / float(px)
+                    etf_contrib[etf] += eff_monthly
+                b_row[etf] = round(etf_units[etf] * float(px), 2)
+            nav_history.append({"date": d_str, "bot_equity": round(eq_v, 2), "benchmarks": b_row})
+
+        benchmarks_summary: list[dict[str, Any]] = []
+        for etf, arr_e in etf_series.items():
+            si = etf_starts[etf]
+            s_px = float(arr_e[si])
+            e_px = float(arr_e[np.flatnonzero(np.isfinite(arr_e))[-1]])
+            val = etf_units[etf] * e_px
+            c_base = etf_contrib[etf] if etf_contrib[etf] > 0 else 1.0
+            benchmarks_summary.append(
+                {
+                    "symbol": etf,
+                    "start_date": all_dates[si].date().isoformat(),
+                    "start_price": round(s_px, 2),
+                    "last_price": round(e_px, 2),
+                    "value": round(val, 2),
+                    "return_pct": round((val / c_base - 1.0) * 100.0, 2),
+                    "partial_history": si > 5,
+                }
+            )
+        result["nav_history"] = nav_history
+        result["benchmarks_summary"] = benchmarks_summary
+
     if include_details:
         result["per_stock"] = per_stock
         result["trades"] = trades
@@ -972,6 +1133,8 @@ def run_rolling_windows(
     trim_above_pct: Optional[float] = 0.10,
     trim_to_pct: float = 0.07,
     top_up_winners: bool = True,
+    slot_sizing: str = "compounding",
+    paper_bot_rules: bool = False,
     commission: float = 0.0012,
     slippage: float = 0.0010,
     strategy_obj: Optional[Strategy] = None,
@@ -1030,6 +1193,8 @@ def run_rolling_windows(
             trim_above_pct=trim_above_pct,
             trim_to_pct=trim_to_pct,
             top_up_winners=top_up_winners,
+            slot_sizing=slot_sizing,
+            paper_bot_rules=paper_bot_rules,
             commission=commission,
             slippage=slippage,
             strategy_obj=strategy_obj,

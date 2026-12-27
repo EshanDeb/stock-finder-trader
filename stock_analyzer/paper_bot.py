@@ -1211,7 +1211,7 @@ def replay_paper_bot(
                 reason = "strategy_exit"
             elif (not use_custom) and (sma200_exit_mode == "daily" or is_m) and _isf(s200) and cf < float(s200):
                 reason = "below_sma200"
-            elif is_m and rk > exit_rank:
+            elif (not use_custom) and is_m and rk > exit_rank:
                 reason = f"rank_exit (#{rk})"
             if reason:
                 pending.append({"action": "SELL", "symbol": sym, "reason": reason})

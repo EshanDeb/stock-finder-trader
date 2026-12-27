@@ -72,6 +72,26 @@ export interface BacktestRunResponse {
   initial_capital?: number;
   monthly_addition?: number;
   final_equity: number;
+  after_tax_equity?: number;
+  after_tax_return_pct?: number;
+  est_tax_total?: number;
+  top5_share_pct?: number | null;
+  slot_sizing?: string;
+  paper_bot_rules?: boolean;
+  benchmarks_summary?: Array<{
+    symbol: string;
+    start_date: string;
+    start_price: number;
+    last_price: number;
+    value: number;
+    return_pct: number;
+    partial_history: boolean;
+  }>;
+  nav_history?: Array<{
+    date: string;
+    bot_equity: number;
+    benchmarks: Record<string, number>;
+  }>;
   nav_end?: number;
   total_return_pct: number;
   cagr_pct: number | null;
@@ -604,7 +624,7 @@ export async function http<T>(url: string, init?: RequestInit): Promise<T> {
 
 // Same-day browser cache (in-memory Map + sessionStorage fallback) so tab switches & refreshes are instant.
 const _MEM_CACHE = new Map<string, unknown>();
-const _CACHE_PREFIX = "sa_apicache_v4:";
+const _CACHE_PREFIX = "sa_apicache_v5:";
 
 function _todayKey(): string {
   return new Date().toISOString().slice(0, 10);
@@ -771,6 +791,8 @@ export const api = {
     trim_above_pct?: number | null;
     trim_to_pct?: number;
     top_up_winners?: boolean;
+    slot_sizing?: "compounding" | "fixed";
+    paper_bot_rules?: boolean;
     top_n_display?: number;
   }) => {
     // Always hit /backtest/run on click? Check cache, but note stock charts depend on backend _LAST_BACKTEST.
@@ -794,6 +816,8 @@ export const api = {
     trim_above_pct?: number | null;
     trim_to_pct?: number;
     top_up_winners?: boolean;
+    slot_sizing?: "compounding" | "fixed";
+    paper_bot_rules?: boolean;
     top_n_display?: number;
   }) =>
     cachedHttp<BacktestRollingResponse>(
