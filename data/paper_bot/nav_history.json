@@ -13,5 +13,21 @@
       "MIDSMALL.NS": 1000000.0,
       "ALPHAETF.NS": 1000000.0
     }
+  },
+  {
+    "date": "2026-12-28",
+    "bot_equity": 994550.99,
+    "bot_nav": 99.46,
+    "bot_cash": 754163.5,
+    "bot_invested": 240387.5,
+    "bot_ret_pct": -0.54,
+    "bot_open_count": 5,
+    "benchmarks": {
+      "MOM30IETF.NS": 994136.8,
+      "NIFTYBEES.NS": 997789.96,
+      "JUNIORBEES.NS": 997089.42,
+      "MIDSMALL.NS": 995026.81,
+      "ALPHAETF.NS": 993815.16
+    }
   }
 ]
