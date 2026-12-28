@@ -46,6 +46,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "initial_capital": 1_000_000.0,
     "monthly_addition": 50_000.0,
     "slot_sizing": "compounding",
+    "buy_order_type": "limit",
+    "buy_limit_buffer_pct": 0.0,
     "slot_size": 50_000.0,
     "half_slot_size": 25_000.0,
     "max_slots": 20,
@@ -110,6 +112,138 @@ def _paths(base_dir: Path = PAPER_BOT_DIR) -> tuple[Path, Path, Path]:
     )
 
 
+def _vetoes_path(base_dir: Path = PAPER_BOT_DIR) -> Path:
+    return base_dir / "vetoes.json"
+
+
+def load_vetoes(base_dir: Path = PAPER_BOT_DIR) -> dict[str, dict[str, Any]]:
+    """Load manual human veto map from `vetoes.json` (read-only by bot, written by UI/user)."""
+    vp = _vetoes_path(base_dir)
+    if not vp.exists():
+        return {}
+    data = _read_json(vp, {})
+    return data if isinstance(data, dict) else {}
+
+
+def _active_vetoes(vetoes: dict[str, dict[str, Any]], as_of: str) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for sym, rec in (vetoes or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        until = str(rec.get("until") or "").strip()
+        if until and as_of and until < as_of:
+            continue
+        out[normalize_symbol(sym)] = rec
+    return out
+
+
+def _sync_vetoes_github(
+    mutate_fn: Any,
+    commit_message: str,
+    base_dir: Path = PAPER_BOT_DIR,
+    env_path: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Read/modify/write `data/paper_bot/vetoes.json` via GitHub Contents API if configured, else local disk."""
+    import base64
+    import urllib.error
+    import urllib.request
+    from .llm import _read_project_env
+
+    vals = _read_project_env(env_path)
+    repo = vals.get("PAPER_BOT_GITHUB_REPO", "").strip().strip("/")
+    branch = vals.get("PAPER_BOT_GITHUB_BRANCH", "").strip() or "main"
+    token = (vals.get("GITHUB_TOKEN", "") or os.environ.get("GITHUB_TOKEN", "")).strip()
+
+    if not repo:
+        cur = load_vetoes(base_dir)
+        updated = mutate_fn(dict(cur))
+        _atomic_write_json(_vetoes_path(base_dir), updated)
+        return updated
+
+    if not token:
+        raise RuntimeError(
+            "GITHUB_TOKEN is required in .env to save vetoes to GitHub "
+            "(create a fine-grained token with Contents: Read & write for this repo only)."
+        )
+
+    api_url = f"https://api.github.com/repos/{repo}/contents/data/paper_bot/vetoes.json"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "stock-analyzer-paper-bot",
+        "Content-Type": "application/json",
+    }
+
+    sha: Optional[str] = None
+    cur: dict[str, dict[str, Any]] = {}
+    get_req = urllib.request.Request(f"{api_url}?ref={branch}", headers=headers)
+    try:
+        with urllib.request.urlopen(get_req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            sha = payload.get("sha")
+            raw = base64.b64decode(payload.get("content", "")).decode("utf-8")
+            parsed = json.loads(raw) if raw.strip() else {}
+            if isinstance(parsed, dict):
+                cur = parsed
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise RuntimeError(f"GitHub read failed ({exc.code}): {exc.reason}") from exc
+
+    updated = mutate_fn(dict(cur))
+    body_obj: dict[str, Any] = {
+        "message": commit_message,
+        "content": base64.b64encode((json.dumps(updated, indent=2) + "\n").encode("utf-8")).decode("ascii"),
+        "branch": branch,
+    }
+    if sha:
+        body_obj["sha"] = sha
+    put_req = urllib.request.Request(
+        api_url,
+        data=json.dumps(body_obj).encode("utf-8"),
+        headers=headers,
+        method="PUT",
+    )
+    try:
+        with urllib.request.urlopen(put_req, timeout=15) as resp:
+            resp.read()
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"GitHub commit failed ({exc.code}): {exc.reason}") from exc
+    return updated
+
+
+def add_veto(
+    symbol: str,
+    reason: str = "manual veto",
+    days: int = 90,
+    base_dir: Path = PAPER_BOT_DIR,
+    env_path: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    norm = normalize_symbol(symbol)
+    today = datetime.now().date()
+    until = (pd.Timestamp(today) + pd.Timedelta(days=max(1, int(days)))).date().isoformat()
+    clean_reason = (reason or "manual veto").strip()[:200]
+
+    def _mutate(cur: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        cur[norm] = {"reason": clean_reason, "added_at": today.isoformat(), "until": until}
+        return cur
+
+    return _sync_vetoes_github(_mutate, f"veto: skip {norm} ({clean_reason})", base_dir=base_dir, env_path=env_path)
+
+
+def remove_veto(
+    symbol: str,
+    base_dir: Path = PAPER_BOT_DIR,
+    env_path: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    norm = normalize_symbol(symbol)
+
+    def _mutate(cur: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        cur.pop(norm, None)
+        return cur
+
+    return _sync_vetoes_github(_mutate, f"veto: remove {norm}", base_dir=base_dir, env_path=env_path)
+
+
 def init_state(
     base_dir: Path = PAPER_BOT_DIR,
     initial_capital: float = 1_000_000.0,
@@ -159,10 +293,15 @@ def init_state(
     return state
 
 
-def load_bot_snapshot(base_dir: Path = PAPER_BOT_DIR, remote_state: Optional[tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]] = None) -> dict[str, Any]:
-    """Return combined UI-friendly snapshot of state, nav history, and trades."""
+def load_bot_snapshot(
+    base_dir: Path = PAPER_BOT_DIR,
+    remote_state: Optional[tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]] = None,
+    remote_vetoes: Optional[dict[str, dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Return combined UI-friendly snapshot of state, nav history, trades, and vetoes."""
     if remote_state is not None:
         state, nav_history, trades = remote_state
+        vetoes = remote_vetoes or {}
     else:
         state_path, nav_path, trades_path = _paths(base_dir)
         if not state_path.exists():
@@ -171,6 +310,7 @@ def load_bot_snapshot(base_dir: Path = PAPER_BOT_DIR, remote_state: Optional[tup
             state = _read_json(state_path, {})
         nav_history = _read_json(nav_path, [])
         trades = _read_json(trades_path, [])
+        vetoes = load_vetoes(base_dir=base_dir)
 
     cfg = {**DEFAULT_CONFIG, **(state.get("config") or {})}
     init_cap = float(cfg.get("initial_capital", 1_000_000.0))
@@ -272,6 +412,11 @@ def load_bot_snapshot(base_dir: Path = PAPER_BOT_DIR, remote_state: Optional[tup
         "trades": list(reversed(trades[-200:])),
         "last_screen_top": state.get("last_screen_top", []),
         "last_veto_checks": state.get("last_veto_checks", []),
+        "active_vetoes": [
+            {"symbol": sym, **rec}
+            for sym, rec in sorted(_active_vetoes(vetoes, state.get("last_run_date") or datetime.now().date().isoformat()).items())
+        ],
+        "veto_log": list(reversed((state.get("veto_log") or [])[-50:])),
     }
 
 
@@ -310,7 +455,13 @@ def fetch_github_snapshot(env_path: Path | None = None) -> dict[str, Any]:
         state = _get("state.json")
         nav_history = _get("nav_history.json")
         trades = _get("trades.json")
-        snap = load_bot_snapshot(remote_state=(state, nav_history, trades))
+        try:
+            vetoes = _get("vetoes.json")
+            if not isinstance(vetoes, dict):
+                vetoes = {}
+        except Exception:
+            vetoes = {}
+        snap = load_bot_snapshot(remote_state=(state, nav_history, trades), remote_vetoes=vetoes)
         snap["sync_source"] = f"github:{repo}@{branch}"
         snap["sync_note"] = f"Synced live from {repo} ({branch})"
         return snap
@@ -360,6 +511,7 @@ def _compute_stock_snapshot(df: pd.DataFrame, bench_df: Optional[pd.DataFrame], 
         "symbol": sym,
         "date": last_date,
         "open": open_px,
+        "low": _lv("low"),
         "close": close,
         "sma_200": _lv("sma_200"),
         "atr_20": _lv("atr_20"),
@@ -457,6 +609,7 @@ def run_daily(
     veto_fn=None,
     as_of_override: Optional[str] = None,
     batch_sleep: float = 1.5,
+    vetoes_override: Optional[dict[str, dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Execute one idempotent post-close daily cycle for the Rs 10L Paper Bot."""
     state_path, nav_path, trades_path = _paths(base_dir)
@@ -480,6 +633,8 @@ def run_daily(
     exit_rank = int(cfg.get("exit_rank", 40))
     trim_above_pct = float(cfg.get("trim_above_pct", 0.10))
     trim_to_pct = float(cfg.get("trim_to_pct", 0.07))
+    buy_order_type = str(cfg.get("buy_order_type", "limit"))
+    buy_limit_buffer_pct = float(cfg.get("buy_limit_buffer_pct", 0.0))
     init_atr_mult = float(cfg.get("init_atr_mult", 4.0))
     trail_atr_mult = float(cfg.get("trail_atr_mult", 8.0))
 
@@ -571,6 +726,12 @@ def run_daily(
     for order in state.get("pending_orders", []):
         if order["symbol"] in factors and order.get("qty"):
             order["qty"] = int(round(int(order["qty"]) / factors[order["symbol"]]))
+
+    raw_vetoes = vetoes_override if vetoes_override is not None else load_vetoes(base_dir=base_dir)
+    active_vetoes = _active_vetoes(raw_vetoes, as_of)
+    veto_log: list[dict[str, Any]] = list(state.get("veto_log") or [])
+    limit_missed: list[str] = []
+    vetoed_today: list[str] = []
 
     remaining_pending: list[dict[str, Any]] = []
     filled_today: list[str] = []
@@ -665,17 +826,43 @@ def run_daily(
                 filled_today.append(f"TRIM {sym} x{qty_trim}")
 
         elif act == "BUY" and sym not in holdings:
+            if sym in active_vetoes:
+                reason = str(active_vetoes[sym].get("reason") or "manual veto")
+                veto_log.append(
+                    {
+                        "date": as_of,
+                        "symbol": sym,
+                        "skip_price": round(op, 2),
+                        "limit_price": round(float(order.get("limit_price") or order.get("est_price") or op), 2),
+                        "last_close": round(float(snap["close"]), 2),
+                        "return_since_pct": round(((float(snap["close"]) / op) - 1.0) * 100.0, 2) if op > 0 else 0.0,
+                        "reason": reason,
+                    }
+                )
+                vetoed_today.append(sym)
+                continue
             if snap.get("lc_today"):
                 continue  # skip filling into a locked lower circuit
+            limit_p = float(order.get("limit_price") or order.get("est_price") or 0.0)
+            if buy_order_type == "limit" and limit_p > 0:
+                low_px = snap.get("low")
+                if low_px is None or float(low_px) > limit_p:
+                    limit_missed.append(sym)
+                    continue  # limit/GTT price was not reached today — do not chase!
+                fill_p = min(op, limit_p)
+                slip_cost = 0.0
+            else:
+                fill_p = op * (1.0 + slippage)
+                slip_cost = 0.0  # updated after qty computed
             budget = min(float(order.get("budget", slot_size)), cash)
-            fill_p = op * (1.0 + slippage)
             qty = int(budget / (fill_p * (1.0 + commission)))
             if qty < 1:
                 continue
             gross = qty * fill_p
             fee = gross * commission
             cost = gross + fee
-            slip_cost = qty * op * slippage
+            if buy_order_type != "limit" or limit_p <= 0:
+                slip_cost = qty * op * slippage
             if cost > cash + 1e-6:
                 continue
             cash -= cost
@@ -837,7 +1024,7 @@ def run_daily(
     for sym in passing_ranked:
         if free_slots <= 0 or buys_queued >= max_new_buys or avail_cash < half_slot:
             break
-        if sym in holdings or sym in queued_syms:
+        if sym in holdings or sym in queued_syms or sym in active_vetoes:
             continue
         sn = snaps[sym]
         c = float(sn["close"])
@@ -874,6 +1061,7 @@ def run_daily(
         reason = f"rank #{rk} (12M {sn['ret_252']*100:.1f}%, RS {sn['rs_252']*100:.1f}%)"
         if with_gemini and veto_note:
             reason += f" | Gemini: {verdict}"
+        limit_px = round(c * (1.0 + buy_limit_buffer_pct), 2)
         new_pending.append(
             {
                 "action": "BUY",
@@ -881,7 +1069,8 @@ def run_daily(
                 "signal_date": as_of,
                 "budget": round(budget, 2),
                 "est_price": round(c, 2),
-                "est_qty": int(budget / c) if c > 0 else 0,
+                "limit_price": limit_px,
+                "est_qty": int(budget / limit_px) if limit_px > 0 else 0,
                 "stop_ref": round(stop_ref, 2),
                 "reason": reason,
                 "rank": rk,
@@ -971,6 +1160,15 @@ def run_daily(
             }
         )
 
+    # Update live mark-to-market shadow returns on previously vetoed buys
+    for vrec in veto_log:
+        v_sym = vrec.get("symbol")
+        v_skip = float(vrec.get("skip_price") or 0.0)
+        if v_sym in fresh and v_skip > 0:
+            v_close = float(snaps[v_sym]["close"])
+            vrec["last_close"] = round(v_close, 2)
+            vrec["return_since_pct"] = round(((v_close / v_skip) - 1.0) * 100.0, 2)
+
     est_tax_total = _estimate_net_tax(trades, stcg_rate, ltcg_rate)
     state.update(
         {
@@ -994,9 +1192,12 @@ def run_daily(
             "benchmark_units": bench_units,
             "last_screen_top": screen_top,
             "last_veto_checks": veto_checks,
+            "veto_log": veto_log[-200:],
             "last_run_summary": (
                 f"As of {as_of}: scanned {len(snaps)} stocks ({len(passing_ranked)} passed screen) | "
                 f"filled {len(filled_today)} order(s), queued {len(new_pending)} for next open"
+                + (f" | vetoed: {', '.join(vetoed_today)}" if vetoed_today else "")
+                + (f" | limit missed: {', '.join(limit_missed)}" if limit_missed else "")
                 + (f" | SIP +₹{round(sip_deposited):,}" if sip_deposited > 0 else "")
                 + (" (Gemini veto ON)" if with_gemini else "")
                 + (f" | price-adjusted: {', '.join(adjusted)}" if adjusted else "")
@@ -1514,8 +1715,9 @@ def send_discord_notification(
             sym = o["symbol"].replace(".NS", "")
             verdict = o.get("alloc_verdict", "APPROVE")
             if o["action"] == "BUY":
+                lim_s = f" @ limit ₹{o['limit_price']:.2f}" if o.get("limit_price") else ""
                 stop_s = f" | stop ₹{o['stop_ref']:.0f}" if o.get("stop_ref") else ""
-                p_lines.append(f"`BUY ` **{sym}** {_inr(o.get('budget'))} (~{o.get('est_qty', 0)} sh){stop_s} [{verdict}]")
+                p_lines.append(f"`BUY ` **{sym}** {_inr(o.get('budget'))} (~{o.get('est_qty', 0)} sh){lim_s}{stop_s} [{verdict}]")
             else:
                 p_lines.append(f"`{o['action']:<4}` **{sym}** x{o.get('qty', 0)} | {o.get('reason', '')}")
         pending_txt = _clip("\n".join(p_lines))

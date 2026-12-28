@@ -112,3 +112,43 @@ def test_monthly_sip_is_unitized_and_slot_scales_with_equity(tmp_path):
     etf = next(b for b in snap_jan["benchmarks"] if b["symbol"] == "NIFTYBEES.NS")
     assert etf["value"] == pytest.approx(1_050_000.0, rel=0.005)
     assert abs(etf["return_pct"]) < 1.0
+
+
+def test_limit_buy_misses_runaway_gap_and_fills_on_touch(tmp_path):
+    init_state(base_dir=tmp_path)
+    d1 = _make_df(drift=0.004, end_date="2026-12-22")
+    s1 = _run(tmp_path, {"AAA.NS": d1}, "2026-12-22")
+    lim = s1["pending_orders"][0]["limit_price"]
+    assert lim == pytest.approx(float(d1["close"].iloc[-1]), abs=0.01)
+
+    # Day 2 runs away above limit (low > limit) -> must NOT fill!
+    gap_up = _extend_bar(d1, "2026-12-23", lim * 1.05, lim * 1.08, lim * 1.03, lim * 1.07)
+    s2 = _run(tmp_path, {"AAA.NS": gap_up}, "2026-12-23")
+    assert s2["holdings"] == []
+    assert "limit missed" in s2["last_run_summary"]
+
+    # Day 3 opens above new limit but dips down to touch it -> fills AT limit!
+    new_lim = s2["pending_orders"][0]["limit_price"]
+    touch = _extend_bar(gap_up, "2026-12-24", new_lim * 1.02, new_lim * 1.04, new_lim * 0.99, new_lim * 1.03)
+    s3 = _run(tmp_path, {"AAA.NS": touch}, "2026-12-24", _next_day(NIFTY, "2026-12-24"))
+    assert len(s3["holdings"]) == 1
+    assert s3["trades"][0]["price"] == pytest.approx(new_lim, abs=0.02)
+
+
+def test_manual_veto_skips_buy_and_logs_shadow_return(tmp_path):
+    init_state(base_dir=tmp_path)
+    d1 = _make_df(drift=0.004, end_date="2026-12-22")
+    _run(tmp_path, {"AAA.NS": d1}, "2026-12-22")
+
+    # Save veto directly to local vetoes.json before day-2 run (isolate from project .env)
+    from stock_analyzer.paper_bot import add_veto
+    add_veto("AAA.NS", reason="high pledge", days=90, base_dir=tmp_path, env_path=tmp_path / "no.env")
+
+    d2 = _next_day(d1, "2026-12-23")
+    s2 = _run(tmp_path, {"AAA.NS": d2}, "2026-12-23")
+    assert s2["holdings"] == []
+    assert s2["pending_orders"] == []
+    assert len(s2["veto_log"]) == 1
+    assert s2["veto_log"][0]["symbol"] == "AAA.NS"
+    assert s2["veto_log"][0]["reason"] == "high pledge"
+    assert len(s2["active_vetoes"]) == 1

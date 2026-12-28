@@ -128,6 +128,41 @@ export default function PaperBot({ onOpenSymbol }: Props) {
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [showScreen, setShowScreen] = useState<boolean>(false);
+  const [vetoTarget, setVetoTarget] = useState<string | null>(null);
+  const [vetoReason, setVetoReason] = useState<string>("");
+  const [vetoBusy, setVetoBusy] = useState<string | null>(null);
+
+  const handleConfirmVeto = async (sym: string) => {
+    setVetoBusy(sym);
+    setError(null);
+    try {
+      await api.paperBotVeto({
+        symbol: sym,
+        reason: vetoReason.trim() || "manual red-flag veto",
+        days: 90,
+      });
+      setVetoTarget(null);
+      setVetoReason("");
+      await loadStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setVetoBusy(null);
+    }
+  };
+
+  const handleRemoveVeto = async (sym: string) => {
+    setVetoBusy(sym);
+    setError(null);
+    try {
+      await api.paperBotRemoveVeto(sym);
+      await loadStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setVetoBusy(null);
+    }
+  };
 
   const loadStatus = async () => {
     setLoading(true);
@@ -192,7 +227,7 @@ export default function PaperBot({ onOpenSymbol }: Props) {
           Universe: <strong>Nifty Total Market (751 + Extras)</strong>, auto-refreshed weekly · Local screen:{" "}
           <code>avg value ≥ ₹{snap?.config.min_avg_value_cr ?? 10} Cr/day</code>, <code>close &gt; SMA200</code>,{" "}
           <code>≥ {Math.round((snap?.config.near_high_pct ?? 0.8) * 100)}% of 52W high</code>, <code>ret 6M/12M &gt; 0</code>,{" "}
-          <code>no_lc_10d</code> · Slot: <strong>{(100 / Math.max(1, snap?.config.max_slots ?? 20)).toFixed(0)}% of equity</strong> (max cap 10% → 7%) · Monthly SIP: <strong>+{fmtInr(snap?.config.monthly_addition ?? 50000)}/mo</strong> · Orders queue at close and fill at next day&apos;s open.
+          <code>no_lc_10d</code> · Slot: <strong>{(100 / Math.max(1, snap?.config.max_slots ?? 20)).toFixed(0)}% of equity</strong> (max cap 10% → 7%) · Monthly SIP: <strong>+{fmtInr(snap?.config.monthly_addition ?? 50000)}/mo</strong> · <code>BUY</code> uses <strong>GTT limit</strong> (fills only if next day trades ≤ limit price; veto any red-flag buy before 5:45 PM IST).
         </p>
       </div>
 
@@ -294,7 +329,7 @@ export default function PaperBot({ onOpenSymbol }: Props) {
           </div>
 
           <div className="card">
-            <h3>Queued Orders for Next Market Open ({snap.pending_orders.length})</h3>
+            <h3>Queued Orders — Next Day GTT / Exit ({snap.pending_orders.length})</h3>
             {snap.pending_orders.length === 0 ? (
               <p className="muted" style={{ margin: 0 }}>No pending orders queued.</p>
             ) : (
@@ -305,41 +340,170 @@ export default function PaperBot({ onOpenSymbol }: Props) {
                     <th>Symbol</th>
                     <th>Verdict</th>
                     <th>Est. Qty / Budget</th>
-                    <th>Est. Price</th>
+                    <th>Limit / Est. ₹</th>
                     <th>Stop Ref</th>
                     <th>Reason</th>
+                    <th>Veto</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {snap.pending_orders.map((o, i) => (
-                    <tr key={`${o.symbol}-${o.action}-${i}`}>
-                      <td><span className={`badge ${badgeForAction(o.action)}`}>{o.action}</span></td>
-                      <td>
-                        <button type="button" className="chip" onClick={() => onOpenSymbol(o.symbol.replace(/\.NS$/i, ""))}>
-                          {o.symbol}
-                        </button>
-                      </td>
-                      <td>
-                        <span className={`badge ${badgeForAction(o.alloc_verdict || "APPROVE")}`}>
-                          {o.alloc_verdict || "APPROVE"}
-                        </span>
-                      </td>
-                      <td>
-                        {o.action === "BUY"
-                          ? `${fmtInr(o.budget)} (~${o.est_qty ?? 0} sh)`
-                          : `${o.qty ?? 0} sh`}
-                      </td>
-                      <td>{o.est_price !== undefined ? `₹${o.est_price.toFixed(2)}` : "—"}</td>
-                      <td style={{ color: o.stop_ref ? "var(--critical)" : undefined }}>
-                        {o.stop_ref ? `₹${o.stop_ref.toFixed(2)}` : "—"}
-                      </td>
-                      <td className="muted">{o.reason}</td>
-                    </tr>
-                  ))}
+                  {snap.pending_orders.map((o, i) => {
+                    const isVetoed = (snap.active_vetoes || []).some((v) => v.symbol === o.symbol);
+                    return (
+                      <React.Fragment key={`${o.symbol}-${o.action}-${i}`}>
+                        <tr style={{ opacity: isVetoed ? 0.55 : 1 }}>
+                          <td><span className={`badge ${badgeForAction(o.action)}`}>{o.action}</span></td>
+                          <td>
+                            <button type="button" className="chip" onClick={() => onOpenSymbol(o.symbol.replace(/\.NS$/i, ""))}>
+                              {o.symbol}
+                            </button>
+                          </td>
+                          <td>
+                            <span className={`badge ${badgeForAction(isVetoed ? "VETO" : (o.alloc_verdict || "APPROVE"))}`}>
+                              {isVetoed ? "VETOED" : (o.alloc_verdict || "APPROVE")}
+                            </span>
+                          </td>
+                          <td>
+                            {o.action === "BUY"
+                              ? `${fmtInr(o.budget)} (~${o.est_qty ?? 0} sh)`
+                              : `${o.qty ?? 0} sh`}
+                          </td>
+                          <td>
+                            {(o.limit_price ?? o.est_price) !== undefined
+                              ? `₹${(o.limit_price ?? o.est_price)!.toFixed(2)}`
+                              : "—"}
+                          </td>
+                          <td style={{ color: o.stop_ref ? "var(--critical)" : undefined }}>
+                            {o.stop_ref ? `₹${o.stop_ref.toFixed(2)}` : "—"}
+                          </td>
+                          <td className="muted">{o.reason}</td>
+                          <td style={{ whiteSpace: "nowrap" }}>
+                            {o.action === "BUY" && (
+                              isVetoed ? (
+                                <button
+                                  type="button"
+                                  className="chip"
+                                  disabled={vetoBusy === o.symbol}
+                                  onClick={() => handleRemoveVeto(o.symbol)}
+                                >
+                                  Undo
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="chip"
+                                  style={{ color: "var(--critical)", borderColor: "var(--critical)" }}
+                                  disabled={vetoBusy === o.symbol}
+                                  onClick={() => {
+                                    setVetoTarget(vetoTarget === o.symbol ? null : o.symbol);
+                                    setVetoReason("");
+                                  }}
+                                >
+                                  Veto
+                                </button>
+                              )
+                            )}
+                          </td>
+                        </tr>
+                        {o.action === "BUY" && vetoTarget === o.symbol && (
+                          <tr>
+                            <td colSpan={8} style={{ background: "#fff7f7" }}>
+                              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                                <span style={{ fontSize: 12 }}>
+                                  Skip <strong>{o.symbol}</strong> for 90 days:
+                                </span>
+                                <input
+                                  value={vetoReason}
+                                  onChange={(e) => setVetoReason(e.target.value)}
+                                  placeholder="Reason (e.g. high pledge, auditor quit, SEBI notice)"
+                                  style={{ flex: 1, minWidth: 220 }}
+                                />
+                                <button
+                                  type="button"
+                                  className="primary"
+                                  style={{ background: "var(--critical)", borderColor: "var(--critical)" }}
+                                  disabled={vetoBusy === o.symbol}
+                                  onClick={() => handleConfirmVeto(o.symbol)}
+                                >
+                                  {vetoBusy === o.symbol ? "Saving..." : "Confirm Veto"}
+                                </button>
+                                <button type="button" onClick={() => setVetoTarget(null)}>Cancel</button>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
                 </tbody>
               </table>
             )}
           </div>
+
+          {((snap.active_vetoes && snap.active_vetoes.length > 0) || (snap.veto_log && snap.veto_log.length > 0)) && (
+            <div className="card">
+              <h3>Manual Vetoes &amp; Shadow Scorecard</h3>
+              {snap.active_vetoes && snap.active_vetoes.length > 0 && (
+                <table style={{ marginBottom: snap.veto_log && snap.veto_log.length > 0 ? 12 : 0 }}>
+                  <thead>
+                    <tr>
+                      <th>Symbol</th>
+                      <th>Reason</th>
+                      <th>Until</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {snap.active_vetoes.map((v) => (
+                      <tr key={v.symbol}>
+                        <td><strong>{v.symbol}</strong></td>
+                        <td className="muted">{v.reason}</td>
+                        <td className="muted">{v.until || "—"}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="chip"
+                            disabled={vetoBusy === v.symbol}
+                            onClick={() => handleRemoveVeto(v.symbol)}
+                          >
+                            Remove
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              {snap.veto_log && snap.veto_log.length > 0 && (
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Skipped Date</th>
+                      <th>Symbol</th>
+                      <th>Skip Price</th>
+                      <th>Latest Close</th>
+                      <th>Since Veto</th>
+                      <th>Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {snap.veto_log.map((vl, i) => (
+                      <tr key={`${vl.symbol}-${vl.date}-${i}`}>
+                        <td>{vl.date}</td>
+                        <td><strong>{vl.symbol}</strong></td>
+                        <td>₹{vl.skip_price.toFixed(2)}</td>
+                        <td>{vl.last_close !== undefined ? `₹${vl.last_close.toFixed(2)}` : "—"}</td>
+                        <td style={{ color: (vl.return_since_pct ?? 0) <= 0 ? "var(--good)" : "var(--critical)", fontWeight: 600 }}>
+                          {vl.return_since_pct !== undefined ? fmtPct(vl.return_since_pct) : "—"}
+                        </td>
+                        <td className="muted">{vl.reason}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          )}
 
           {snap.last_veto_checks.length > 0 && (
             <div className="card">

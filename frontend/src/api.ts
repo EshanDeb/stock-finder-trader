@@ -211,6 +211,7 @@ export interface PaperBotPendingOrder {
   qty?: number;
   est_qty?: number;
   est_price?: number;
+  limit_price?: number;
   stop_ref?: number;
   reason: string;
   rank: number | null;
@@ -321,6 +322,21 @@ export interface PaperBotSnapshot {
     earnings_backed: string;
     summary: string;
     llm_used: boolean;
+  }>;
+  active_vetoes?: Array<{
+    symbol: string;
+    reason: string;
+    added_at?: string;
+    until?: string;
+  }>;
+  veto_log?: Array<{
+    date: string;
+    symbol: string;
+    skip_price: number;
+    limit_price?: number;
+    last_close?: number;
+    return_since_pct?: number;
+    reason: string;
   }>;
 }
 
@@ -863,6 +879,16 @@ export const api = {
       body
     ),
   paperBotStatus: (sync: boolean = true) => http<PaperBotSnapshot>(`/paper-bot/status?sync=${sync ? "true" : "false"}`),
+  paperBotVeto: (body: { symbol: string; reason: string; days?: number }) =>
+    http<{ ok: boolean; symbol: string }>("/paper-bot/veto", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  paperBotRemoveVeto: (symbol: string) =>
+    http<{ ok: boolean; symbol: string }>(`/paper-bot/veto/${encodeURIComponent(symbol)}`, {
+      method: "DELETE",
+    }),
   paperBotRun: (body: { with_gemini: boolean; refresh_universe?: boolean }) =>
     http<PaperBotSnapshot>("/paper-bot/run", {
       method: "POST",

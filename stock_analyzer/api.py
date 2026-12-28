@@ -23,9 +23,11 @@ from .finder import compute_finder, parse_chartink_symbols
 from .llm import get_llm_model, is_llm_configured
 from .paper_bot import (
     PAPER_BOT_DIR,
+    add_veto as pb_add_veto,
     fetch_github_snapshot as pb_fetch_github,
     init_state as pb_init_state,
     load_bot_snapshot as pb_load_snapshot,
+    remove_veto as pb_remove_veto,
     replay_paper_bot as pb_replay,
     run_daily as pb_run_daily,
 )
@@ -830,6 +832,39 @@ def paper_bot_run(body: PaperBotRunBody) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
         _PB_LOCK.release()
+
+
+class PaperBotVetoBody(BaseModel):
+    symbol: str
+    reason: str = "manual veto"
+    days: int = Field(90, ge=1, le=365)
+
+
+@app.post("/paper-bot/veto")
+def paper_bot_veto(body: PaperBotVetoBody) -> dict[str, Any]:
+    try:
+        updated = pb_add_veto(
+            symbol=body.symbol,
+            reason=body.reason,
+            days=body.days,
+            base_dir=_PAPER_BOT_DIR,
+        )
+        return _sanitize({"ok": True, "symbol": normalize_symbol(body.symbol), "active_vetoes": updated})
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.delete("/paper-bot/veto/{symbol}")
+def paper_bot_remove_veto(symbol: str) -> dict[str, Any]:
+    try:
+        updated = pb_remove_veto(symbol=symbol, base_dir=_PAPER_BOT_DIR)
+        return _sanitize({"ok": True, "symbol": normalize_symbol(symbol), "active_vetoes": updated})
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/paper-bot/reset")
