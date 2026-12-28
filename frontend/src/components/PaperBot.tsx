@@ -192,7 +192,7 @@ export default function PaperBot({ onOpenSymbol }: Props) {
           Universe: <strong>Nifty Total Market (751 + Extras)</strong>, auto-refreshed weekly · Local screen:{" "}
           <code>avg value ≥ ₹{snap?.config.min_avg_value_cr ?? 10} Cr/day</code>, <code>close &gt; SMA200</code>,{" "}
           <code>≥ {Math.round((snap?.config.near_high_pct ?? 0.8) * 100)}% of 52W high</code>, <code>ret 6M/12M &gt; 0</code>,{" "}
-          <code>no_lc_10d</code> · Orders queue at close and fill at next day&apos;s open.
+          <code>no_lc_10d</code> · Slot: <strong>{(100 / Math.max(1, snap?.config.max_slots ?? 20)).toFixed(0)}% of equity</strong> (max cap 10% → 7%) · Monthly SIP: <strong>+{fmtInr(snap?.config.monthly_addition ?? 50000)}/mo</strong> · Orders queue at close and fill at next day&apos;s open.
         </p>
       </div>
 
@@ -203,10 +203,13 @@ export default function PaperBot({ onOpenSymbol }: Props) {
           <div className="card">
             <div className="tiles">
               <div className="tile">
-                <div className="tile-label">Bot Equity</div>
+                <div className="tile-label">Bot Equity (NAV: {snap.nav !== undefined ? snap.nav.toFixed(1) : "100.0"})</div>
                 <div className="tile-val">{fmtInr(snap.equity)}</div>
                 <div style={{ fontSize: 12, color: snap.total_return_pct >= 0 ? "var(--good)" : "var(--critical)", fontWeight: 600 }}>
                   {fmtPct(snap.total_return_pct)}
+                  {snap.total_contributed !== undefined && snap.total_contributed > snap.config.initial_capital && (
+                    <span className="muted" style={{ fontWeight: 400 }}> · in: {fmtInr(snap.total_contributed)}</span>
+                  )}
                 </div>
               </div>
               <div className="tile">
@@ -221,6 +224,9 @@ export default function PaperBot({ onOpenSymbol }: Props) {
                 <div className="tile-val">{fmtInr(snap.cash)}</div>
                 <div className="muted" style={{ fontSize: 12 }}>
                   {snap.deployed_pct.toFixed(1)}% invested · {snap.holdings.length}/{snap.config.max_slots} slots
+                  {snap.effective_slot_size !== undefined && (
+                    <> · {fmtInr(snap.effective_slot_size)}/slot ({(100 / Math.max(1, snap.config.max_slots)).toFixed(0)}%)</>
+                  )}
                 </div>
               </div>
               <div className="tile">
@@ -236,7 +242,10 @@ export default function PaperBot({ onOpenSymbol }: Props) {
 
             <div style={{ marginTop: 12 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                <strong>Benchmark Race (Identical {fmtInr(snap.config.initial_capital)} Start)</strong>
+                <strong>
+                  Benchmark Race (Identical {fmtInr(snap.config.initial_capital)} Start
+                  {(snap.config.monthly_addition ?? 0) > 0 ? ` + ${fmtInr(snap.config.monthly_addition)}/mo SIP` : ""})
+                </strong>
                 <span className="muted" style={{ fontSize: 12 }}>
                   Nifty 50: {snap.last_nifty_close ?? "—"} vs SMA200 {snap.last_nifty_sma_200 ?? "—"}
                   {snap.last_market_above_200 !== null ? (snap.last_market_above_200 ? " (ABOVE)" : " (BELOW)") : ""}

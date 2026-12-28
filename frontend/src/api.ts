@@ -256,6 +256,8 @@ export interface PaperBotSnapshot {
   config: {
     universe: string;
     initial_capital: number;
+    monthly_addition?: number;
+    slot_sizing?: string;
     slot_size: number;
     half_slot_size: number;
     max_slots: number;
@@ -282,6 +284,9 @@ export interface PaperBotSnapshot {
   equity: number;
   cash: number;
   invested: number;
+  total_contributed?: number;
+  nav?: number;
+  effective_slot_size?: number;
   deployed_pct: number;
   total_return_pct: number;
   realized_pnl: number;

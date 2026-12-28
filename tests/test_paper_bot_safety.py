@@ -89,3 +89,26 @@ def test_short_term_loss_offsets_long_term_gain():
         {"action": "SELL", "pnl": -40_000.0, "hold_days": 30},
     ]
     assert _estimate_net_tax(trades) == 60_000.0 * 0.125
+
+
+def test_monthly_sip_is_unitized_and_slot_scales_with_equity(tmp_path):
+    init_state(base_dir=tmp_path)
+    dec_df = _make_df(drift=0.004, end_date="2026-12-31")
+    snap_dec = _run(tmp_path, {"AAA.NS": dec_df}, "2026-12-31")
+    assert snap_dec["total_contributed"] == pytest.approx(1_000_000.0)
+    assert snap_dec["effective_slot_size"] == pytest.approx(50_000.0)
+
+    # First bar of January triggers exactly +50,000 SIP without changing NAV return
+    jan_df = _next_day(dec_df, "2027-01-01")
+    nifty_jan = _next_day(NIFTY, "2027-01-01")
+    snap_jan = _run(tmp_path, {"AAA.NS": jan_df}, "2027-01-01", nifty_jan)
+    assert snap_jan["total_contributed"] == pytest.approx(1_050_000.0)
+    assert snap_jan["effective_slot_size"] == pytest.approx(snap_jan["equity"] / 20.0, abs=0.05)
+    assert snap_jan["effective_slot_size"] > 50_000.0
+    # Re-running the same January bar must NOT double-deposit the SIP
+    snap_jan2 = _run(tmp_path, {"AAA.NS": jan_df}, "2027-01-01", nifty_jan)
+    assert snap_jan2["total_contributed"] == pytest.approx(1_050_000.0)
+    # Deposit itself must not fake profit (ETF and bot stay near 0% return on flat fill bar)
+    etf = next(b for b in snap_jan["benchmarks"] if b["symbol"] == "NIFTYBEES.NS")
+    assert etf["value"] == pytest.approx(1_050_000.0, rel=0.005)
+    assert abs(etf["return_pct"]) < 1.0

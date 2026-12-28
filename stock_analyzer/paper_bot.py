@@ -44,6 +44,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "universe": "totalmarket",
     "years": 2.0,
     "initial_capital": 1_000_000.0,
+    "monthly_addition": 50_000.0,
+    "slot_sizing": "compounding",
     "slot_size": 50_000.0,
     "half_slot_size": 25_000.0,
     "max_slots": 20,
@@ -131,6 +133,8 @@ def init_state(
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "config": cfg,
         "cash": float(initial_capital),
+        "total_contributed": float(initial_capital),
+        "nav_units": (float(initial_capital) / 100.0) if initial_capital > 0 else 0.0,
         "realized_pnl": 0.0,
         "est_tax_total": 0.0,
         "total_costs": 0.0,
@@ -168,8 +172,11 @@ def load_bot_snapshot(base_dir: Path = PAPER_BOT_DIR, remote_state: Optional[tup
         nav_history = _read_json(nav_path, [])
         trades = _read_json(trades_path, [])
 
-    cfg = state.get("config", DEFAULT_CONFIG)
+    cfg = {**DEFAULT_CONFIG, **(state.get("config") or {})}
     init_cap = float(cfg.get("initial_capital", 1_000_000.0))
+    total_contributed = float(state.get("total_contributed", init_cap))
+    nav_units = float(state.get("nav_units", (init_cap / 100.0) if init_cap > 0 else 0.0))
+    max_slots = int(cfg.get("max_slots", 20))
     holdings_dict = state.get("holdings", {})
     invested = sum(float(h.get("qty", 0)) * float(h.get("last_close", h.get("avg_cost", 0))) for h in holdings_dict.values())
     cash = float(state.get("cash", init_cap))
@@ -178,17 +185,20 @@ def load_bot_snapshot(base_dir: Path = PAPER_BOT_DIR, remote_state: Optional[tup
         (float(h.get("last_close", h.get("avg_cost", 0))) - float(h.get("avg_cost", 0))) * float(h.get("qty", 0))
         for h in holdings_dict.values()
     )
-    ret_pct = ((equity / init_cap) - 1.0) * 100.0 if init_cap > 0 else 0.0
+    nav = (equity / nav_units) if nav_units > 0 else 100.0
+    ret_pct = (nav - 100.0) if nav_units > 0 else (((equity / total_contributed) - 1.0) * 100.0 if total_contributed > 0 else 0.0)
     deployed_pct = (invested / equity * 100.0) if equity > 0 else 0.0
+    eff_slot_size = (equity / max_slots) if (cfg.get("slot_sizing") == "compounding" and max_slots > 0) else float(cfg.get("slot_size", 50_000.0))
 
-    # Benchmark summary table
+    # Benchmark summary table (unitized time-weighted return matches bot NAV apples-to-apples)
     bench_summary: list[dict[str, Any]] = []
     bu = state.get("benchmark_units", {})
     for sym in cfg.get("benchmarks", list(BENCHMARK_ETFS)):
         rec = bu.get(sym)
         if rec and rec.get("units"):
             val = float(rec["units"]) * float(rec.get("last_price", rec.get("start_price", 0)))
-            b_ret = ((val / init_cap) - 1.0) * 100.0 if init_cap > 0 else 0.0
+            b_nav_u = float(rec.get("nav_units", (init_cap / 100.0) if init_cap > 0 else 0.0))
+            b_ret = ((val / b_nav_u) - 100.0) if b_nav_u > 0 else (((val / init_cap) - 1.0) * 100.0 if init_cap > 0 else 0.0)
             bench_summary.append(
                 {
                     "symbol": sym,
@@ -199,7 +209,7 @@ def load_bot_snapshot(base_dir: Path = PAPER_BOT_DIR, remote_state: Optional[tup
                 }
             )
         else:
-            bench_summary.append({"symbol": sym, "start_price": None, "last_price": None, "value": round(init_cap, 2), "return_pct": 0.0})
+            bench_summary.append({"symbol": sym, "start_price": None, "last_price": None, "value": round(total_contributed, 2), "return_pct": 0.0})
 
     # Enriched holdings list
     holdings_list = []
@@ -244,6 +254,9 @@ def load_bot_snapshot(base_dir: Path = PAPER_BOT_DIR, remote_state: Optional[tup
         "equity": round(equity, 2),
         "cash": round(cash, 2),
         "invested": round(invested, 2),
+        "total_contributed": round(total_contributed, 2),
+        "nav": round(nav, 2),
+        "effective_slot_size": round(eff_slot_size, 2),
         "deployed_pct": round(deployed_pct, 1),
         "total_return_pct": round(ret_pct, 2),
         "realized_pnl": round(float(state.get("realized_pnl", 0.0)), 2),
@@ -251,7 +264,7 @@ def load_bot_snapshot(base_dir: Path = PAPER_BOT_DIR, remote_state: Optional[tup
         "est_tax_total": round(float(state.get("est_tax_total", 0.0)), 2),
         "total_costs": round(float(state.get("total_costs", 0.0)), 2),
         "after_tax_equity": round(equity - float(state.get("est_tax_total", 0.0)), 2),
-        "after_tax_return_pct": round(((equity - float(state.get("est_tax_total", 0.0))) / init_cap - 1.0) * 100.0, 2) if init_cap > 0 else 0.0,
+        "after_tax_return_pct": round((((equity - float(state.get("est_tax_total", 0.0))) / nav_units) - 100.0), 2) if nav_units > 0 else (round(((equity - float(state.get("est_tax_total", 0.0))) / total_contributed - 1.0) * 100.0, 2) if total_contributed > 0 else 0.0),
         "holdings": holdings_list,
         "pending_orders": state.get("pending_orders", []),
         "benchmarks": bench_summary,
@@ -450,9 +463,11 @@ def run_daily(
     state = init_state(base_dir=base_dir) if not state_path.exists() else _read_json(state_path, {})
     nav_history: list[dict[str, Any]] = _read_json(nav_path, [])
     trades: list[dict[str, Any]] = _read_json(trades_path, [])
-    cfg = state["config"]
+    cfg = {**DEFAULT_CONFIG, **(state.get("config") or {})}
     years = float(cfg.get("years", 2.0))
     init_cap = float(cfg.get("initial_capital", 1_000_000.0))
+    monthly_addition = float(cfg.get("monthly_addition", 0.0))
+    slot_sizing = str(cfg.get("slot_sizing", "compounding"))
     slippage = float(cfg.get("slippage", 0.001))
     commission = float(cfg.get("commission", 0.0015))
     stcg_rate = float(cfg.get("stcg_tax_rate", 0.20))
@@ -725,12 +740,32 @@ def run_daily(
 
     invested = sum(int(h["qty"]) * float(h.get("last_close", h["avg_cost"])) for h in holdings.values())
     total_equity = cash + invested
+    total_contributed = float(state.get("total_contributed", init_cap))
+    nav_units = float(state.get("nav_units", (init_cap / 100.0) if init_cap > 0 else 0.0))
 
     # 7. Queue next-day exits & trims (evaluated at today's close)
     is_month_rebal = (
         state.get("last_run_date") is None
         or str(as_of)[:7] != str(state.get("last_run_date"))[:7]
     )
+    # Scheduled monthly SIP deposit (only on first run of a new month after initial month!)
+    sip_deposited = 0.0
+    if (
+        monthly_addition > 0
+        and state.get("last_run_date") is not None
+        and str(as_of)[:7] != str(state.get("last_run_date"))[:7]
+    ):
+        prev_nav = (total_equity / nav_units) if nav_units > 0 else 100.0
+        cash += monthly_addition
+        nav_units += monthly_addition / prev_nav
+        total_contributed += monthly_addition
+        total_equity = cash + invested
+        sip_deposited = monthly_addition
+
+    # Dynamic % slot sizing (e.g. equity / 20 = 5% of current portfolio)
+    if slot_sizing == "compounding" and max_slots > 0 and total_equity > 0:
+        slot_size = total_equity / max_slots
+        half_slot = 0.5 * slot_size
     new_pending = list(remaining_pending)
     queued_syms = {o["symbol"] for o in new_pending}
     exited_today_syms: set[str] = set()
@@ -858,7 +893,7 @@ def run_daily(
         buys_queued += 1
         queued_syms.add(sym)
 
-    # 9. Update all 5 ETF benchmarks (identical Rs 10L lump-sum on first run)
+    # 9. Update all 5 ETF benchmarks (identical start corpus + matching monthly SIP deposits)
     bench_units: dict[str, dict[str, float]] = state.get("benchmark_units", {})
     bench_row: dict[str, float] = {}
     for etf in cfg.get("benchmarks", list(BENCHMARK_ETFS)):
@@ -874,19 +909,34 @@ def run_daily(
         if rec is None:
             if px <= 0:
                 continue
-            rec = bench_units[etf] = {"units": init_cap / px, "start_price": px}
+            rec = bench_units[etf] = {
+                "units": init_cap / px,
+                "start_price": px,
+                "contrib": init_cap,
+                "nav_units": (init_cap / 100.0) if init_cap > 0 else 0.0,
+            }
         else:
             factor = _adjustment_factor(bdf, rec.get("ref_date") or last_run, rec.get("ref_close") or rec.get("last_price"))
             rec["units"] = float(rec["units"]) / factor
             rec["start_price"] = float(rec["start_price"]) * factor
+            rec.setdefault("contrib", init_cap)
+            rec.setdefault("nav_units", (init_cap / 100.0) if init_cap > 0 else 0.0)
+            if sip_deposited > 0 and px > 0:
+                etf_val_pre = float(rec["units"]) * px
+                etf_prev_nav = (etf_val_pre / float(rec["nav_units"])) if float(rec["nav_units"]) > 0 else 100.0
+                rec["units"] = float(rec["units"]) + sip_deposited / px
+                rec["nav_units"] = float(rec["nav_units"]) + sip_deposited / etf_prev_nav
+                rec["contrib"] = float(rec["contrib"]) + sip_deposited
         rec.update({"last_price": px, "ref_date": bar_date, "ref_close": px})
         bench_row[etf] = round(float(bench_units[etf]["units"]) * px, 2)
 
-    # 10. Append/update today's NAV row (idempotent for same date)
-    bot_ret_pct = ((total_equity / init_cap) - 1.0) * 100.0 if init_cap > 0 else 0.0
+    # 10. Append/update today's NAV row (idempotent for same date; deposit-proof unitized return)
+    nav_now = (total_equity / nav_units) if nav_units > 0 else 100.0
+    bot_ret_pct = (nav_now - 100.0) if nav_units > 0 else (((total_equity / total_contributed) - 1.0) * 100.0 if total_contributed > 0 else 0.0)
     nav_row = {
         "date": as_of,
         "bot_equity": round(total_equity, 2),
+        "bot_nav": round(nav_now, 2),
         "bot_cash": round(cash, 2),
         "bot_invested": round(invested, 2),
         "bot_ret_pct": round(bot_ret_pct, 2),
@@ -924,7 +974,10 @@ def run_daily(
     est_tax_total = _estimate_net_tax(trades, stcg_rate, ltcg_rate)
     state.update(
         {
+            "config": cfg,
             "cash": round(cash, 2),
+            "total_contributed": round(total_contributed, 2),
+            "nav_units": round(nav_units, 6),
             "realized_pnl": round(realized_pnl, 2),
             "est_tax_total": round(est_tax_total, 2),
             "total_costs": round(total_costs, 2),
@@ -944,6 +997,7 @@ def run_daily(
             "last_run_summary": (
                 f"As of {as_of}: scanned {len(snaps)} stocks ({len(passing_ranked)} passed screen) | "
                 f"filled {len(filled_today)} order(s), queued {len(new_pending)} for next open"
+                + (f" | SIP +₹{round(sip_deposited):,}" if sip_deposited > 0 else "")
                 + (" (Gemini veto ON)" if with_gemini else "")
                 + (f" | price-adjusted: {', '.join(adjusted)}" if adjusted else "")
                 + (f" | NO DATA for held: {', '.join(sorted(set(holdings) - fresh))}" if set(holdings) - fresh else "")
