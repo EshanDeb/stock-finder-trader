@@ -38,7 +38,7 @@
   "est_tax_total": 0.0,
   "total_costs": 368.2,
   "last_run_date": "2026-12-28",
-  "last_run_at": "2026-12-28T14:40:37",
+  "last_run_at": "2026-12-28T22:35:01",
   "last_universe_size": 726,
   "last_screen_passed": 192,
   "last_universe_source": "universe_totalmarket.txt",
@@ -534,7 +534,7 @@
     }
   ],
   "last_veto_checks": [],
-  "last_run_summary": "As of 2026-12-28: scanned 726 stocks (192 passed screen) | filled 5 order(s), queued 5 for next open",
+  "last_run_summary": "As of 2026-12-28: scanned 726 stocks (192 passed screen) | filled 0 order(s), queued 5 for next open",
   "total_contributed": 1000000.0,
   "nav_units": 10000.0,
   "veto_log": []
