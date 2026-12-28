@@ -451,14 +451,29 @@ def fetch_github_snapshot(env_path: Path | None = None) -> dict[str, Any]:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def _get_live_vetoes() -> dict[str, Any]:
+        # GitHub Contents API avoids raw.githubusercontent.com's ~5-minute CDN cache after UI edits.
+        if token:
+            api_url = f"https://api.github.com/repos/{repo}/contents/data/paper_bot/vetoes.json?ref={branch}"
+            api_headers = {
+                "Accept": "application/vnd.github.raw+json",
+                "Authorization": f"Bearer {token}",
+                "User-Agent": "stock-analyzer-paper-bot",
+                "Cache-Control": "no-cache",
+            }
+            req = urllib.request.Request(api_url, headers=api_headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data if isinstance(data, dict) else {}
+        data = _get("vetoes.json")
+        return data if isinstance(data, dict) else {}
+
     try:
         state = _get("state.json")
         nav_history = _get("nav_history.json")
         trades = _get("trades.json")
         try:
-            vetoes = _get("vetoes.json")
-            if not isinstance(vetoes, dict):
-                vetoes = {}
+            vetoes = _get_live_vetoes()
         except Exception:
             vetoes = {}
         snap = load_bot_snapshot(remote_state=(state, nav_history, trades), remote_vetoes=vetoes)
