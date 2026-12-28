@@ -880,13 +880,21 @@ export const api = {
     ),
   paperBotStatus: (sync: boolean = true) => http<PaperBotSnapshot>(`/paper-bot/status?sync=${sync ? "true" : "false"}`),
   paperBotVeto: (body: { symbol: string; reason: string; days?: number }) =>
-    http<{ ok: boolean; symbol: string }>("/paper-bot/veto", {
+    http<{
+      ok: boolean;
+      symbol: string;
+      active_vetoes: Record<string, { reason: string; added_at?: string; until?: string }>;
+    }>("/paper-bot/veto", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
   paperBotRemoveVeto: (symbol: string) =>
-    http<{ ok: boolean; symbol: string }>(`/paper-bot/veto/${encodeURIComponent(symbol)}`, {
+    http<{
+      ok: boolean;
+      symbol: string;
+      active_vetoes: Record<string, { reason: string; added_at?: string; until?: string }>;
+    }>(`/paper-bot/veto/${encodeURIComponent(symbol)}`, {
       method: "DELETE",
     }),
   paperBotRun: (body: { with_gemini: boolean; refresh_universe?: boolean }) =>

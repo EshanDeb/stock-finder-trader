@@ -837,7 +837,7 @@ def paper_bot_run(body: PaperBotRunBody) -> dict[str, Any]:
 class PaperBotVetoBody(BaseModel):
     symbol: str
     reason: str = "manual veto"
-    days: int = Field(90, ge=1, le=365)
+    days: int = Field(7, ge=1, le=365)
 
 
 @app.post("/paper-bot/veto")

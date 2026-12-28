@@ -214,7 +214,7 @@ def _sync_vetoes_github(
 def add_veto(
     symbol: str,
     reason: str = "manual veto",
-    days: int = 90,
+    days: int = 7,
     base_dir: Path = PAPER_BOT_DIR,
     env_path: Path | None = None,
 ) -> dict[str, dict[str, Any]]:

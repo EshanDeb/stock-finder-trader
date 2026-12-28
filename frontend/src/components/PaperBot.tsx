@@ -132,18 +132,24 @@ export default function PaperBot({ onOpenSymbol }: Props) {
   const [vetoReason, setVetoReason] = useState<string>("");
   const [vetoBusy, setVetoBusy] = useState<string | null>(null);
 
+  const toVetoList = (map: Record<string, { reason: string; added_at?: string; until?: string }>) =>
+    Object.entries(map)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([symbol, rec]) => ({ symbol, ...rec }));
+
   const handleConfirmVeto = async (sym: string) => {
     setVetoBusy(sym);
     setError(null);
     try {
-      await api.paperBotVeto({
+      const res = await api.paperBotVeto({
         symbol: sym,
         reason: vetoReason.trim() || "manual red-flag veto",
-        days: 90,
+        days: 7,
       });
       setVetoTarget(null);
       setVetoReason("");
-      await loadStatus();
+      // Update immediately from GitHub Contents API response (avoids raw.githubusercontent CDN lag!)
+      setSnap((prev) => (prev ? { ...prev, active_vetoes: toVetoList(res.active_vetoes) } : prev));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -155,8 +161,8 @@ export default function PaperBot({ onOpenSymbol }: Props) {
     setVetoBusy(sym);
     setError(null);
     try {
-      await api.paperBotRemoveVeto(sym);
-      await loadStatus();
+      const res = await api.paperBotRemoveVeto(sym);
+      setSnap((prev) => (prev ? { ...prev, active_vetoes: toVetoList(res.active_vetoes) } : prev));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -360,7 +366,7 @@ export default function PaperBot({ onOpenSymbol }: Props) {
                           </td>
                           <td>
                             <span className={`badge ${badgeForAction(isVetoed ? "VETO" : (o.alloc_verdict || "APPROVE"))}`}>
-                              {isVetoed ? "VETOED" : (o.alloc_verdict || "APPROVE")}
+                              {isVetoed ? "VETO" : (o.alloc_verdict || "APPROVE")}
                             </span>
                           </td>
                           <td>
@@ -410,7 +416,7 @@ export default function PaperBot({ onOpenSymbol }: Props) {
                             <td colSpan={8} style={{ background: "#fff7f7" }}>
                               <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                                 <span style={{ fontSize: 12 }}>
-                                  Skip <strong>{o.symbol}</strong> for 90 days:
+                                  Skip <strong>{o.symbol}</strong> for 7 days:
                                 </span>
                                 <input
                                   value={vetoReason}
