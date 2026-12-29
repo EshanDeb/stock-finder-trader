@@ -38,9 +38,9 @@
   "est_tax_total": 0.0,
   "total_costs": 368.2,
   "last_run_date": "2026-12-28",
-  "last_run_at": "2026-12-28T22:35:01",
+  "last_run_at": "2026-12-29T20:05:48",
   "last_universe_size": 726,
-  "last_screen_passed": 192,
+  "last_screen_passed": 194,
   "last_universe_source": "universe_totalmarket.txt",
   "last_market_above_200": true,
   "last_nifty_close": 25390.65,
@@ -188,11 +188,11 @@
     "MOM30IETF.NS": {
       "units": 32573.28909278673,
       "start_price": 30.700000762939453,
-      "last_price": 30.520000457763672,
+      "last_price": 30.43000030517578,
       "contrib": 1000000.0,
       "nav_units": 10000.0,
-      "ref_date": "2026-12-28",
-      "ref_close": 30.520000457763672
+      "ref_date": "2026-12-29",
+      "ref_close": 30.43000030517578
     },
     "NIFTYBEES.NS": {
       "units": 3453.277320152257,
@@ -252,7 +252,7 @@
       "rs_252_pct": 221.3,
       "ret_126_pct": 118.2,
       "pct_from_high": -4.2,
-      "avg_val_20_cr": 331.5,
+      "avg_val_20_cr": 331.4,
       "stop_ref": 1874.88,
       "held": true
     },
@@ -336,7 +336,7 @@
       "rs_252_pct": 185.9,
       "ret_126_pct": 95.4,
       "pct_from_high": -3.1,
-      "avg_val_20_cr": 647.0,
+      "avg_val_20_cr": 646.7,
       "stop_ref": 2500.13,
       "held": false
     },
@@ -516,7 +516,7 @@
       "rs_252_pct": 127.9,
       "ret_126_pct": 14.1,
       "pct_from_high": -10.9,
-      "avg_val_20_cr": 209.9,
+      "avg_val_20_cr": 209.8,
       "stop_ref": 1359.0,
       "held": false
     },
@@ -534,7 +534,7 @@
     }
   ],
   "last_veto_checks": [],
-  "last_run_summary": "As of 2026-12-28: scanned 726 stocks (192 passed screen) | filled 0 order(s), queued 5 for next open",
+  "last_run_summary": "As of 2026-12-28: scanned 726 stocks (194 passed screen) | filled 0 order(s), queued 5 for next open",
   "total_contributed": 1000000.0,
   "nav_units": 10000.0,
   "veto_log": []
