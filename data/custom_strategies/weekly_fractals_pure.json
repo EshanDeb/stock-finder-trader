@@ -1,0 +1,25 @@
+{
+  "key": "weekly_fractals_pure",
+  "name": "Weekly Fractals 2 (Pure Breakout)",
+  "description": "Pure causal weekly Bill Williams Fractals 2 (no SMA200, no ATR stop): buys when close crosses above the latest confirmed weekly fractal high or 2+ retest weekly resistance cluster; trails and exits cleanly on close below the latest confirmed weekly fractal low.",
+  "hypothesis": "Riding breakouts above recent confirmed weekly resistance and exiting only when the most recent confirmed weekly fractal low breaks avoids premature selling at resistance and whipsaws from SMA200/ATR stops.",
+  "entry": {
+    "op": "any",
+    "rules": [
+      { "op": "crosses_above", "left": "close", "right": "w_frac_high" },
+      { "op": "crosses_above", "left": "close", "right": "w_sr_res" }
+    ]
+  },
+  "exit": {
+    "op": "<",
+    "left": "close",
+    "right": "w_frac_low"
+  },
+  "trim": null,
+  "stop_atr_mult": 0.0,
+  "trailing_chandelier_mult": null,
+  "max_bars": null,
+  "source_prompt": "Pure weekly Bill Williams Fractals 2 breakout above most recent confirmed fractal high or 2+ retest resistance cluster, riding the wave with exit on close below the most recent confirmed weekly fractal low (no SMA200, no ATR stop).",
+  "research_expr": null,
+  "unsupported_requirements": []
+}

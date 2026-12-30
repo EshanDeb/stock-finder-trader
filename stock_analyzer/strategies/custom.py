@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, model_validator
 from ..checks import CheckResult, _clean_scalar, _isfinite
 from ..config import Config
 from ..data import ROOT_DIR
-from ..indicators import add_indicators, atr, ema, rsi, sma, weekly_fractals
+from ..indicators import add_indicators, atr, ema, rsi, sma, weekly_fractal_levels, weekly_fractals
 from ..research.features import ALL_FEATURES, FEATURE_DESCRIPTIONS, compute_features
 from ..signals import compute_exit_signals
 from .base import PositionView, Strategy, confidence, plan, safety_stop, score
@@ -59,6 +59,10 @@ BASE_FIELD_DESCRIPTIONS: dict[str, str] = {
     "bench_sma": "Benchmark 200-day SMA",
     "w_frac_low": "Confirmed weekly Bill Williams Fractal 2 low (causal, 2-week confirmation lag)",
     "w_frac_high": "Confirmed weekly Bill Williams Fractal 2 high (causal, 2-week confirmation lag)",
+    "w_frac_low_prev2": "2nd most recent confirmed weekly Fractal 2 low (causal, 2-week lag)",
+    "w_frac_low_min2": "Lower of last 2 confirmed weekly Fractal 2 lows (causal, 2-week lag)",
+    "w_sr_sup": "Multi-retest weekly support cluster (2+ confirmed fractal lows within ±4% in 52w, causal)",
+    "w_sr_res": "Multi-retest weekly resistance cluster (2+ confirmed fractal highs within ±4% in 52w, causal)",
     "close_pos": "Close position within today's bar range: (close - low) / (high - low) in [0, 1] (>= 0.75 means upper 25%)",
     "atr_contracting_10d": "True when ATR(14) is strictly lower than its value 10 trading sessions ago (causal)",
     "day_of_month": "Calendar day of month (1-31)",
@@ -159,7 +163,7 @@ class CustomStrategySpec(BaseModel):
     entry: RuleNode
     exit: Optional[RuleNode] = None
     trim: Optional[RuleNode] = None
-    stop_atr_mult: float = Field(3.0, ge=0.5, le=10.0)
+    stop_atr_mult: float = Field(3.0, ge=0.0, le=10.0)
     trailing_chandelier_mult: Optional[float] = Field(None, ge=1.0, le=10.0)
     max_bars: Optional[int] = Field(None, ge=2, le=1000)
     source_prompt: str = ""
@@ -452,6 +456,9 @@ class CustomStrategy(Strategy):
         w_fl, w_fh = weekly_fractals(ind, width=2)
         ind["w_frac_low"] = w_fl
         ind["w_frac_high"] = w_fh
+        w_lvls = weekly_fractal_levels(ind, width=2, cluster_pct=0.04)
+        for col in ("w_frac_low_prev2", "w_frac_low_min2", "w_sr_sup", "w_sr_res"):
+            ind[col] = w_lvls[col]
         bar_range = (ind["high"] - ind["low"]).replace(0.0, np.nan)
         ind["close_pos"] = (ind["close"] - ind["low"]) / bar_range
         ind["atr_contracting_10d"] = (ind["atr"] < ind["atr"].shift(10)).fillna(False).astype(bool)
@@ -508,7 +515,11 @@ class CustomStrategy(Strategy):
             signal = "WAIT"
             reason = f"Waiting for entry rule: {describe_rule(self.spec.entry)}"
 
-        exit_rule_parts = [f"{self.spec.stop_atr_mult:g} ATR safety stop"]
+        exit_rule_parts = (
+            [f"{self.spec.stop_atr_mult:g} ATR safety stop"]
+            if self.spec.stop_atr_mult > 0
+            else ["Rule-managed exit (no ATR initial stop)"]
+        )
         if self.spec.trailing_chandelier_mult is not None:
             exit_rule_parts.append(f"{self.spec.trailing_chandelier_mult:g} ATR Chandelier trail")
         if self.spec.exit is not None:
@@ -519,7 +530,11 @@ class CustomStrategy(Strategy):
 
         tp = None
         if signal == "BUY":
-            stop = safety_stop(ind, mult=self.spec.stop_atr_mult)
+            if self.spec.stop_atr_mult > 0:
+                stop = safety_stop(ind, mult=self.spec.stop_atr_mult)
+            else:
+                fl_ref = row.get("w_frac_low", float("nan"))
+                stop = float(fl_ref) if (_isfinite(fl_ref) and 0 < float(fl_ref) < c) else max(0.01, c * 0.90)
             tp = plan(ind, stop=stop, exit_rule=exit_rule_text, target_r=2.0)
 
         exit_signals = compute_exit_signals(ind, self.cfg)

@@ -28,13 +28,14 @@ import pandas as pd
 
 from .config import Config
 from .data import ROOT_DIR, _cache_paths, attach_benchmark, fetch_ohlcv, normalize_symbol
-from .indicators import atr, sma
+from .indicators import atr, frama_channel, sma
 from .replay import compute_xirr
 from .strategies import CustomStrategy, Strategy, get_strategy
 from .strategies.custom import eval_rule_series
 
 PORTFOLIO_STRATEGIES: tuple[str, ...] = (
     "momentum_12m",
+    "momentum_12m_frama_half",
     "momentum_12m_mkt",
     "momentum_12m_mkt_entry",
     "momentum_12m_mkt_entry_buf3",
@@ -99,7 +100,7 @@ def _estimate_net_tax(trades: list[dict[str, Any]], stcg_rate: float = 0.20, ltc
     return round(max(0.0, net_stcg) * stcg_rate + max(0.0, net_ltcg) * ltcg_rate, 2)
 
 
-def _prep_stock_frame(df: pd.DataFrame) -> pd.DataFrame:
+def _prep_stock_frame(df: pd.DataFrame, include_frama: bool = False) -> pd.DataFrame:
     """Compute strictly causal daily indicators needed by all portfolio strategies."""
     out = df.copy().sort_index()
     close = out["close"]
@@ -140,6 +141,9 @@ def _prep_stock_frame(df: pd.DataFrame) -> pd.DataFrame:
     qtr = pd.Series(idx.quarter, index=out.index)
     cols["month_start"] = ((yr != yr.shift(1)) | (mon != mon.shift(1))).fillna(True).astype(bool)
     cols["quarter_start"] = ((yr != yr.shift(1)) | (qtr != qtr.shift(1))).fillna(True).astype(bool)
+    if include_frama:
+        fr = frama_channel(out, N=26, distance=1.5)
+        cols["frama_green"] = (fr["frama_state"] == 1.0).to_numpy(dtype=bool)
     # Attach in one step: inserting columns one at a time dominated replay/screen runtime.
     return pd.concat([out.drop(columns=list(cols), errors="ignore"), pd.DataFrame(cols, index=out.index)], axis=1)
 
@@ -147,6 +151,8 @@ def _prep_stock_frame(df: pd.DataFrame) -> pd.DataFrame:
 def _strategy_params(strategy: str) -> dict[str, Any]:
     if strategy == "momentum_12m":
         return {"rebal": "month", "rank_col": "ret_252", "init_atr": 4.0, "trail_atr": 8.0, "mkt_filter": False}
+    if strategy == "momentum_12m_frama_half":
+        return {"rebal": "month", "rank_col": "ret_252", "init_atr": 4.0, "trail_atr": 8.0, "mkt_filter": False, "frama_half": True}
     if strategy == "momentum_12m_mkt":
         return {"rebal": "month", "rank_col": "ret_252", "init_atr": 4.0, "trail_atr": 8.0, "mkt_filter": True, "mkt_exit": True}
     if strategy == "momentum_12m_mkt_entry":
@@ -299,14 +305,26 @@ def run_portfolio_backtest(
         strategy_label = strategy
         params = _strategy_params(strategy)
 
+    use_frama_half = bool(params.get("frama_half", False))
     if _prepped_override is not None:
-        prepped = _prepped_override
+        if use_frama_half:
+            prepped = {}
+            for sym, p in _prepped_override.items():
+                if "frama_green" in p.columns:
+                    prepped[sym] = p
+                else:
+                    fr = frama_channel(p, N=26, distance=1.5)
+                    cp = p.copy()
+                    cp["frama_green"] = (fr["frama_state"] == 1.0).to_numpy(dtype=bool)
+                    prepped[sym] = cp
+        else:
+            prepped = _prepped_override
     else:
         prepped = {}
         for sym, df in universe_dfs.items():
             if df is None or len(df) < 260:
                 continue
-            p = _prep_stock_frame(df)
+            p = _prep_stock_frame(df, include_frama=use_frama_half)
             if is_custom_obj:
                 assert strategy_obj is not None
                 ind = strategy_obj.indicators(df)
@@ -508,7 +526,11 @@ def run_portfolio_backtest(
             return
         cash -= cost
         total_costs += fee + (qty * price * slippage)
-        init_stop = max(0.01, fill_p - init_atr * atr_val) if _valid(atr_val) else fill_p * 0.85
+        init_stop = (
+            (max(0.01, fill_p - init_atr * atr_val) if _valid(atr_val) else fill_p * 0.85)
+            if init_atr > 0
+            else 0.0
+        )
         positions[sym] = _Pos(
             symbol=sym,
             entry_date=d_str,
@@ -530,6 +552,7 @@ def run_portfolio_backtest(
     arr_ex: dict[str, np.ndarray] = {}
     arr_lc10: dict[str, np.ndarray] = {}
     arr_lct: dict[str, np.ndarray] = {}
+    arr_fg: dict[str, np.ndarray] = {}
     nan_arr = np.full(n_days, np.nan, dtype=float)
     false_arr = np.zeros(n_days, dtype=bool)
     for sym, df in aligned.items():
@@ -539,6 +562,7 @@ def run_portfolio_backtest(
         arr_ex[sym] = df["_strat_exit"].to_numpy(dtype=bool, na_value=False) if "_strat_exit" in df.columns else false_arr
         arr_lc10[sym] = df["lc_10d"].fillna(False).to_numpy(dtype=bool) if "lc_10d" in df.columns else false_arr
         arr_lct[sym] = df["lc_today"].fillna(False).to_numpy(dtype=bool) if "lc_today" in df.columns else false_arr
+        arr_fg[sym] = df["frama_green"].fillna(False).to_numpy(dtype=bool) if "frama_green" in df.columns else false_arr
     arr_open = arr["open"]
     arr_close = arr["close"]
     arr_atr = arr["atr_20"]
@@ -695,7 +719,7 @@ def run_portfolio_backtest(
                 s200 = arr_s200[sym][idx]
                 rk = rank_map.get(sym, 10_000)
 
-                if strategy in ("momentum_12m", "momentum_12m_mkt", "momentum_12m_mkt_entry", "momentum_12m_mkt_entry_buf3"):
+                if strategy in ("momentum_12m", "momentum_12m_frama_half", "momentum_12m_mkt", "momentum_12m_mkt_entry", "momentum_12m_mkt_entry_buf3"):
                     exit_mult = float(params.get("sma_exit_mult", 1.0))
                     below_sma = _isf(c) and _isf(s200) and c < exit_mult * s200
                     rank_fail = is_rank_rebal and rk > exit_rank
@@ -730,7 +754,7 @@ def run_portfolio_backtest(
                     return bool(arr_ent[sym][idx]) and not bool(arr_ex[sym][idx])
                 c = arr_close[sym][idx]
                 s200 = arr_s200[sym][idx]
-                if strategy in ("momentum_12m", "momentum_12m_mkt", "momentum_12m_mkt_entry", "momentum_12m_mkt_entry_buf3"):
+                if strategy in ("momentum_12m", "momentum_12m_frama_half", "momentum_12m_mkt", "momentum_12m_mkt_entry", "momentum_12m_mkt_entry_buf3"):
                     r252 = arr_r252[sym][idx]
                     rs252 = arr_rs252[sym][idx]
                     base_ok = bool(_isf(r252) and r252 > 0 and _isf(rs252) and rs252 > 0 and _isf(c) and _isf(s200) and c > s200)
@@ -814,6 +838,8 @@ def run_portfolio_backtest(
                     max_new_buys=(max_new_buys_per_day if paper_bot_rules else None),
                 )
                 for sym, amt, action in orders:
+                    if use_frama_half and action == "buy" and not arr_fg[sym][idx]:
+                        amt = amt * 0.5
                     pending_buys.append((sym, amt, float(params["init_atr"]), action))
 
         # 6. Mark-to-market equity & mutual-fund NAV per unit

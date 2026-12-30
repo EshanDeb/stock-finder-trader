@@ -555,7 +555,7 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
             if (!info || isPreset) return null;
             return (
               <span className="badge">
-                Stop: {info.stop_atr_mult ?? 3} ATR · Trail:{" "}
+                Stop: {(info.stop_atr_mult ?? 3) > 0 ? `${info.stop_atr_mult ?? 3} ATR` : "Rule"} · Trail:{" "}
                 {info.trail_atr_mult !== null && info.trail_atr_mult !== undefined
                   ? `${info.trail_atr_mult} ATR Chandelier`
                   : "Channel / Rule exit"}

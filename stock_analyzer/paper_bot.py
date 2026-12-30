@@ -1476,7 +1476,11 @@ def replay_paper_bot(
                 cash -= cost
                 total_costs += fee + slip_c
                 av = arr_a[sym][idx]
-                istop = max(0.01, fp - init_atr_mult * float(av)) if _isf(av) else fp * 0.85
+                istop = (
+                    (max(0.01, fp - init_atr_mult * float(av)) if _isf(av) else fp * 0.85)
+                    if init_atr_mult > 0
+                    else 0.0
+                )
                 holdings[sym] = {
                     "qty": qty, "cost": cost, "avg_cost": cost / qty, "entry_date": d_str,
                     "highest_close": fp, "initial_stop": istop, "trail_stop": istop,

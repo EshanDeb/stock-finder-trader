@@ -119,7 +119,7 @@ def compute_finder(
     for sym, df in universe_dfs.items():
         if df is None or len(df) < 260:
             continue
-        p = _prep_stock_frame(df)
+        p = _prep_stock_frame(df, include_frama=(strategy == "momentum_12m_frama_half"))
         row = p.iloc[-1]
         ts = p.index[-1]
         if latest_date is None or ts > latest_date:
@@ -180,6 +180,7 @@ def compute_finder(
             "prox_52w": _latest_valid(p["prox_52w"]),
             "avg_val_20_cr": avg_val_20_cr,
             "lc_10d": lc_10d,
+            "frama_green": bool(row["frama_green"]) if "frama_green" in p.columns else True,
             "strat_entry": strat_entry_val,
             "strat_exit": strat_exit_val,
         }
@@ -208,7 +209,7 @@ def compute_finder(
         c, s50, s100, s200 = s["close"], s["sma_50"], s["sma_100"], s["sma_200"]
         r126, r252, rs126, rs252 = s["ret_126"], s["ret_252"], s["rs_126"], s["rs_252"]
         h252, rv20, rv252 = s["high_252"], s["rvol_20"], s["rvol_252"]
-        if strategy in ("momentum_12m", "momentum_12m_mkt", "momentum_12m_mkt_entry", "momentum_12m_mkt_entry_buf3"):
+        if strategy in ("momentum_12m", "momentum_12m_frama_half", "momentum_12m_mkt", "momentum_12m_mkt_entry", "momentum_12m_mkt_entry_buf3"):
             return bool(_valid(r252) and r252 > 0 and _valid(rs252) and rs252 > 0 and _valid(c) and _valid(s200) and c > s200)
         if strategy == "high_52w":
             return bool(_valid(c) and _valid(h252) and c >= 0.95 * h252 and _valid(rs126) and rs126 > 0 and _valid(s200) and c > s200)
@@ -228,7 +229,7 @@ def compute_finder(
             return "strategy_exit" if s.get("strat_exit", False) else None
         c, s50, s200 = s["close"], s["sma_50"], s["sma_200"]
         rk = rank_map.get(sym, 10_000)
-        if strategy in ("momentum_12m", "momentum_12m_mkt", "momentum_12m_mkt_entry", "momentum_12m_mkt_entry_buf3"):
+        if strategy in ("momentum_12m", "momentum_12m_frama_half", "momentum_12m_mkt", "momentum_12m_mkt_entry", "momentum_12m_mkt_entry_buf3"):
             exit_mult = float(params.get("sma_exit_mult", 1.0))
             if rk > exit_rank:
                 return f"rank {rk} > {exit_rank}"
@@ -410,6 +411,11 @@ def compute_finder(
                     "rank": rk,
                     "reason": (
                         f"rank #{rk} (12M ret {ret_str}, RS {rs_str})"
+                        + (
+                            " · half-size (FRAMA neutral/down)"
+                            if (strategy == "momentum_12m_frama_half" and not snap.get("frama_green", True))
+                            else ""
+                        )
                         if act == "buy"
                         else f"top-up winner below target (rank #{rk})"
                     ),
@@ -421,19 +427,25 @@ def compute_finder(
                     if hs["symbol"] == sym:
                         hs["status"] = "TOP_UP"
 
-    # Build top-N ranked leaderboard
+    # Build top-N ranked leaderboard — always include passing stocks even beyond top_n_display
+    # (so event-based custom strategies like weekly_fractals_pure aren't hidden below rank #50).
     ranked_top: list[dict[str, Any]] = []
+    passing_cap = max(top_n_display, 200)
     for sym in ranked:
         s = snaps[sym]
         pe = _passes_entry(sym)
         if not pe and len(ranked_top) >= top_n_display:
             continue
-        if len(ranked_top) >= top_n_display:
+        if pe and len(ranked_top) >= passing_cap:
             break
         price = s["close"]
         h252 = s["high_252"]
         pct_from_high = ((price / h252) - 1.0) * 100.0 if (price and h252 and h252 > 0) else None
-        stop_ref = (price - init_atr_mult * s["atr_20"]) if (price and s["atr_20"]) else None
+        stop_ref = (
+            (price - init_atr_mult * s["atr_20"])
+            if (init_atr_mult > 0 and price and s["atr_20"])
+            else None
+        )
         stop_risk_pct = ((price - max(0.01, stop_ref)) / price * 100.0) if (price and stop_ref is not None and price > 0) else None
         ranked_top.append(
             {

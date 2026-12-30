@@ -151,6 +151,179 @@ def weekly_fractals(df: pd.DataFrame, width: int = 2) -> tuple[pd.Series, pd.Ser
     return aligned_fl, aligned_fh
 
 
+def weekly_fractal_levels(
+    df: pd.DataFrame,
+    width: int = 2,
+    cluster_pct: float = 0.04,
+) -> pd.DataFrame:
+    """Strictly causal weekly Fractals(width) + multi-retest S/R clusters.
+
+    Resamples daily OHLCV to W-FRI, confirms strict unique pivots only after `width`
+    completed weeks, and shifts Friday -> Saturday (+1 day) so values never leak into
+    an incomplete week.
+    """
+    cols = [
+        "w_frac_low",
+        "w_frac_high",
+        "w_frac_low_prev2",
+        "w_frac_low_min2",
+        "w_sr_sup",
+        "w_sr_res",
+    ]
+    if df is None or df.empty:
+        return pd.DataFrame(index=df.index if df is not None else None, columns=cols, dtype=float)
+
+    wk = df.resample("W-FRI").agg(
+        {"open": "first", "high": "max", "low": "min", "close": "last"}
+    ).dropna()
+    nw = len(wk)
+    if nw < 2 * width + 1:
+        return pd.DataFrame(np.nan, index=df.index, columns=cols, dtype=float)
+
+    h = wk["high"].to_numpy(dtype=float)
+    l = wk["low"].to_numpy(dtype=float)
+
+    is_fh = np.zeros(nw, dtype=bool)
+    is_fl = np.zeros(nw, dtype=bool)
+    for i in range(width, nw - width):
+        hw = h[i - width : i + width + 1]
+        lw = l[i - width : i + width + 1]
+        if h[i] >= np.max(hw) and np.sum(hw == h[i]) == 1:
+            is_fh[i] = True
+        if l[i] <= np.min(lw) and np.sum(lw == l[i]) == 1:
+            is_fl[i] = True
+
+    out = {c: np.full(nw, np.nan, dtype=float) for c in cols}
+    conf_lows: list[tuple[int, float]] = []
+    conf_highs: list[tuple[int, float]] = []
+
+    def _best_cluster(vals: list[float]) -> float:
+        if len(vals) < 2:
+            return np.nan
+        best_cnt = 0
+        best_lvl = np.nan
+        for v in vals:
+            if v <= 0:
+                continue
+            grp = [x for x in vals if abs(x - v) / v <= cluster_pct]
+            if len(grp) >= 2 and len(grp) > best_cnt:
+                best_cnt = len(grp)
+                best_lvl = float(np.median(grp))
+        return best_lvl
+
+    for t in range(nw):
+        src = t - width
+        if src >= 0:
+            if is_fl[src]:
+                conf_lows.append((t, float(l[src])))
+            if is_fh[src]:
+                conf_highs.append((t, float(h[src])))
+
+        if conf_lows:
+            out["w_frac_low"][t] = conf_lows[-1][1]
+            if len(conf_lows) >= 2:
+                out["w_frac_low_prev2"][t] = conf_lows[-2][1]
+                out["w_frac_low_min2"][t] = min(conf_lows[-1][1], conf_lows[-2][1])
+            rec_l52 = [v for wt, v in conf_lows if t - wt <= 52]
+            out["w_sr_sup"][t] = _best_cluster(rec_l52)
+
+        if conf_highs:
+            out["w_frac_high"][t] = conf_highs[-1][1]
+            rec_h52 = [v for wt, v in conf_highs if t - wt <= 52]
+            out["w_sr_res"][t] = _best_cluster(rec_h52)
+
+    wk_out = pd.DataFrame(out, index=wk.index + pd.Timedelta(days=1))
+    return wk_out.reindex(df.index, method="ffill").astype(float)
+
+
+def frama_channel(
+    df: pd.DataFrame,
+    N: int = 26,
+    distance: float = 1.5,
+    vol_len: int = 200,
+) -> pd.DataFrame:
+    """Strictly causal FRAMA Channel (ported from BigBeluga Pine v5 indicator).
+
+    Returns DataFrame with frama_filt, frama_upper, frama_lower, frama_break_up,
+    frama_break_dn, and frama_state (+1.0 green/up, -1.0 blue/down, 0.0 neutral).
+    """
+    if N < 2 or N % 2 != 0:
+        raise ValueError("N must be an even integer >= 2")
+    cols = ["frama_filt", "frama_upper", "frama_lower", "frama_break_up", "frama_break_dn", "frama_state"]
+    if df is None or df.empty:
+        return pd.DataFrame(index=df.index if df is not None else None, columns=cols, dtype=float)
+
+    half = N // 2
+    high = df["high"].to_numpy(dtype=float)
+    low = df["low"].to_numpy(dtype=float)
+    close = df["close"].to_numpy(dtype=float)
+    n = len(df)
+
+    hl2 = 0.5 * (high + low)
+    hlc3 = (high + low + close) / 3.0
+    vol = pd.Series(high - low, index=df.index).rolling(vol_len, min_periods=vol_len).mean().to_numpy(dtype=float)
+
+    h_s = pd.Series(high)
+    l_s = pd.Series(low)
+    n3 = ((h_s.rolling(N).max() - l_s.rolling(N).min()) / N).to_numpy(dtype=float)
+    n1 = ((h_s.rolling(half).max() - l_s.rolling(half).min()) / half).to_numpy(dtype=float)
+    n2 = ((h_s.shift(half).rolling(half).max() - l_s.shift(half).rolling(half).min()) / half).to_numpy(dtype=float)
+
+    filt = np.full(n, np.nan, dtype=float)
+    raw_buf = np.zeros(5, dtype=float)
+    prev_filt = np.nan
+    for i in range(n):
+        p = hl2[i]
+        if not np.isfinite(p):
+            continue
+        if np.isfinite(n1[i]) and np.isfinite(n2[i]) and np.isfinite(n3[i]) and n1[i] > 0 and n2[i] > 0 and n3[i] > 0:
+            dimen = (np.log(n1[i] + n2[i]) - np.log(n3[i])) / np.log(2.0)
+            alpha = float(np.clip(np.exp(-4.6 * (dimen - 1.0)), 0.01, 1.0))
+        else:
+            alpha = 1.0
+        cur = p if not np.isfinite(prev_filt) else (alpha * p + (1.0 - alpha) * prev_filt)
+        raw_buf[i % 5] = p if i < N + 1 else cur
+        sm = float(np.mean(raw_buf)) if i >= 4 else np.nan
+        filt[i] = sm
+        prev_filt = sm if np.isfinite(sm) else cur
+
+    upper = filt + vol * distance
+    lower = filt - vol * distance
+
+    prev_hlc3 = np.roll(hlc3, 1)
+    prev_hlc3[0] = np.nan
+    prev_up = np.roll(upper, 1)
+    prev_up[0] = np.nan
+    prev_lo = np.roll(lower, 1)
+    prev_lo[0] = np.nan
+    break_up = (prev_hlc3 <= prev_up) & (hlc3 > upper)
+    break_dn = (prev_hlc3 >= prev_lo) & (hlc3 < lower)
+
+    state = np.zeros(n, dtype=float)
+    cur_st = 0.0
+    for i in range(1, n):
+        if np.isfinite(filt[i]) and np.isfinite(filt[i - 1]):
+            if (close[i - 1] <= filt[i - 1] and close[i] > filt[i]) or (close[i - 1] >= filt[i - 1] and close[i] < filt[i]):
+                cur_st = 0.0
+        if break_up[i]:
+            cur_st = 1.0
+        elif break_dn[i]:
+            cur_st = -1.0
+        state[i] = cur_st
+
+    return pd.DataFrame(
+        {
+            "frama_filt": filt,
+            "frama_upper": upper,
+            "frama_lower": lower,
+            "frama_break_up": break_up.astype(float),
+            "frama_break_dn": break_dn.astype(float),
+            "frama_state": state,
+        },
+        index=df.index,
+    )
+
+
 def mask_unconfirmed_pivots(ind: pd.DataFrame, width: int) -> pd.DataFrame:
     """Return a copy of `ind` with the last `width` bars' pivot flags forced False."""
     out = ind.copy()

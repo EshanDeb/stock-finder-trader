@@ -297,3 +297,29 @@ def test_llm_fallback_on_503(monkeypatch, tmp_path: Path):
     assert out.ok is True
     assert calls == ["gemini/gemini-3.5-flash-lite", "gemini/gemini-3.5-flash"]
     assert used_model == "gemini/gemini-3.5-flash"
+
+
+def test_weekly_fractal_levels_and_pure_strategy_are_causal():
+    from stock_analyzer.indicators import weekly_fractal_levels
+
+    df = uptrend_breakout()
+    full = weekly_fractal_levels(df, width=2, cluster_pct=0.04)
+    for col in ("w_frac_low", "w_frac_high", "w_frac_low_prev2", "w_frac_low_min2", "w_sr_sup", "w_sr_res"):
+        assert col in full.columns
+
+    # Strictly causal: truncating future bars must not change past values
+    cut = int(len(df) * 0.7)
+    trunc = weekly_fractal_levels(df.iloc[:cut], width=2, cluster_pct=0.04)
+    pd.testing.assert_frame_equal(full.iloc[:cut], trunc, check_dtype=True)
+
+    # Saved pure custom strategy loads cleanly with stop_atr_mult=0.0
+    strat = get_strategy("weekly_fractals_pure")
+    assert isinstance(strat, CustomStrategy)
+    assert strat.stop_atr_mult == 0.0
+    assert strat.trail_atr_mult is None
+    ind = strat.indicators(df)
+    sig = strat.evaluate(ind, symbol="UP.NS")
+    assert sig["signal"] in ("BUY", "WAIT", "SELL")
+    if sig["signal"] == "BUY":
+        assert sig["trade_plan"] is not None
+        assert sig["trade_plan"]["stop"] < sig["close"]

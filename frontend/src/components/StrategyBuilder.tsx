@@ -327,7 +327,7 @@ export default function StrategyBuilder({
                   <div className="tile-label">Exit & Risk</div>
                   <div style={{ fontWeight: 600, marginTop: 4 }}>{draft.human_summary.exit}</div>
                   <div className="muted" style={{ marginTop: 4 }}>
-                    Safety stop: {draft.human_summary.stop_atr_mult} ATR
+                    Safety stop: {draft.human_summary.stop_atr_mult > 0 ? `${draft.human_summary.stop_atr_mult} ATR` : "Rule-managed (no ATR stop)"}
                     {draft.human_summary.trailing_chandelier_mult
                       ? ` · Trail: ${draft.human_summary.trailing_chandelier_mult} ATR Chandelier`
                       : ""}
@@ -486,7 +486,7 @@ export default function StrategyBuilder({
                   <td style={{ fontFamily: "monospace", fontSize: 12 }}>{s.key}</td>
                   <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>
                     <span className="badge">
-                      {s.stop_atr_mult ?? 3} ATR /{" "}
+                      {(s.stop_atr_mult ?? 3) > 0 ? `${s.stop_atr_mult ?? 3} ATR` : "Rule"} /{" "}
                       {s.trail_atr_mult !== null && s.trail_atr_mult !== undefined
                         ? `${s.trail_atr_mult} ATR`
                         : "Rule exit"}

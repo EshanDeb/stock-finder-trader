@@ -477,6 +477,7 @@ class BacktestRollingBody(BaseModel):
 
 PORTFOLIO_PRESET_LABELS: dict[str, str] = {
     "momentum_12m": "12M Relative Momentum",
+    "momentum_12m_frama_half": "12M Momentum + FRAMA(1.5) Half-Size",
     "momentum_12m_mkt": "12M Momentum + Market Filter (Entry & Exit)",
     "momentum_12m_mkt_entry": "12M Momentum + Market Filter (Entry Only)",
     "momentum_12m_mkt_entry_buf3": "12M Momentum + Mkt Filter (3% SMA200 Buffer)",

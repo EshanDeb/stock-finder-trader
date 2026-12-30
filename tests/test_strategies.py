@@ -232,3 +232,29 @@ def test_portfolio_backtest_runs_weekly_fractals():
     assert "total_return_pct" in res
     assert "max_drawdown_pct" in res
     assert "nav_end" in res
+
+
+def test_frama_channel_is_strictly_causal_and_portfolio_preset_runs():
+    from stock_analyzer.indicators import frama_channel
+    from stock_analyzer.portfolio_backtest import PORTFOLIO_STRATEGIES, run_portfolio_backtest
+
+    assert "momentum_12m_frama_half" in PORTFOLIO_STRATEGIES
+    df = uptrend_breakout()
+    full = frama_channel(df, N=26, distance=1.5)
+    for col in ("frama_filt", "frama_upper", "frama_lower", "frama_break_up", "frama_break_dn", "frama_state"):
+        assert col in full.columns
+
+    cut = int(len(df) * 0.7)
+    trunc = frama_channel(df.iloc[:cut], N=26, distance=1.5)
+    pd.testing.assert_frame_equal(full.iloc[:cut], trunc, check_dtype=True)
+
+    res = run_portfolio_backtest(
+        {"AAA.NS": uptrend_breakout(), "BBB.NS": choppy_flat()},
+        strategy="momentum_12m_frama_half",
+        mode="fixed",
+        initial_capital=1_000_000.0,
+        n_slots=2,
+    )
+    assert res["strategy"] == "momentum_12m_frama_half"
+    assert "total_return_pct" in res
+    assert "max_drawdown_pct" in res
