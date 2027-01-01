@@ -32,13 +32,13 @@ _SYSTEM_PROMPT = """You are a conservative risk-control analyst reviewing a sing
 already selected by a deterministic momentum rule (12M return > 0, RS > 0, close > SMA200, liquid, no locked lower circuit).
 
 Your ONLY job is qualitative capital allocation into three strict buckets:
-- APPROVE (full slot, e.g. Rs 50,000): clean story, no known governance/surveillance/fraud/regulatory red flags.
-- REDUCE_SIZE (half slot, e.g. Rs 25,000): valid technical setup but elevated risk (extreme volatility/stop width > 20%, stretched rally without clear earnings confirmation, sector overhang, or uncertain news).
-- VETO (Rs 0, skip): ONLY for concrete hard red flags (ASM/GSM/T2T surveillance, promoter pledge spike, auditor resignation, SEBI action/fraud, USFDA import alert, severe earnings shock, or corporate-action/split distortion).
+- APPROVE (full slot): clean story, no known governance/surveillance/fraud/regulatory/event red flags.
+- REDUCE_SIZE (half slot): valid technical setup but elevated event/tape risk (upcoming F&O inclusion/debut, upcoming earnings within 14d, extreme volatility/stop width > 20%, stretched rally with heavy down days/distribution, corporate-action overhang, or uncertain news).
+- VETO (skip): ONLY for concrete hard red flags explicitly supported by the supplied headlines/data (ASM/GSM/T2T surveillance, promoter pledge spike, auditor resignation, SEBI action/fraud, USFDA import alert, severe earnings shock, or corporate-action/split distortion).
 
 Rules:
-- Never invent facts or predict prices.
-- If you do not have real-time filings/news for this ticker, DO NOT hallucinate a veto — use APPROVE or REDUCE_SIZE with confidence="LOW" and note that live verification is needed.
+- Cite ONLY the supplied headlines, earnings date, and tape metrics — NEVER invent news or predict prices.
+- If no headlines are supplied, DO NOT hallucinate a veto — use APPROVE or REDUCE_SIZE with confidence="LOW".
 - Keep summary to 1-2 crisp sentences."""
 
 
@@ -50,6 +50,9 @@ def evaluate_candidate(
     pct_from_high: float | None,
     stop_risk_pct: float | None,
     avg_value_cr: float | None,
+    headlines: list[dict] | None = None,
+    earnings: dict | None = None,
+    tape_flags: dict | None = None,
 ) -> dict:
     """Return structured veto/allocation verdict dict for one BUY candidate."""
     if not is_llm_configured():
@@ -68,6 +71,26 @@ def evaluate_candidate(
     def _f(v: float | None, suffix: str = "%") -> str:
         return f"{v:.1f}{suffix}" if v is not None else "n/a"
 
+    news_block = "None found."
+    if headlines:
+        lines = []
+        for h in headlines[:6]:
+            dt_s = h.get("date", "")
+            src = f" ({h['source']})" if h.get("source") else ""
+            lines.append(f"- [{dt_s}] {h.get('title', '')}{src}")
+        news_block = "\n".join(lines)
+
+    earn_txt = (
+        f"{earnings['date']} (in {earnings['days_away']} days)"
+        if earnings and earnings.get("date")
+        else "unknown"
+    )
+    tape_txt = ""
+    if tape_flags:
+        ext = tape_flags.get("ext_sma200_pct")
+        hd = tape_flags.get("heavy_down_days_10d", 0)
+        tape_txt = f"Extension vs SMA200: {_f(ext)} | Heavy down days (<= -4% in 10d): {hd}\n"
+
     user_prompt = (
         f"Stock: {symbol} (NSE)\n"
         f"Close: Rs {close:.2f}\n"
@@ -75,6 +98,9 @@ def evaluate_candidate(
         f"Distance from 52W high: {_f(pct_from_high)}\n"
         f"4 ATR initial stop risk: {_f(stop_risk_pct)}\n"
         f"20D avg traded value: {_f(avg_value_cr, ' Cr/day')}\n"
+        f"{tape_txt}"
+        f"Next earnings date: {earn_txt}\n"
+        f"Recent headlines (last 14d):\n{news_block}\n"
         "Return your qualitative allocation verdict as JSON."
     )
     res, model = structured_completion(

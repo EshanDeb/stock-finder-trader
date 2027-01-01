@@ -152,3 +152,33 @@ def test_manual_veto_skips_buy_and_logs_shadow_return(tmp_path):
     assert s2["veto_log"][0]["symbol"] == "AAA.NS"
     assert s2["veto_log"][0]["reason"] == "high pledge"
     assert len(s2["active_vetoes"]) == 1
+
+
+def test_event_brief_detects_risk_flags_without_changing_orders(tmp_path):
+    from stock_analyzer.event_brief import build_event_brief, detect_event_keywords
+
+    headlines = [
+        {"title": "Cupid enters NSE F&O segment; placed under ASM Stage I", "date": "2026-12-30", "source": "Livemint", "url": "https://example.com/1"},
+        {"title": "Cupid shares plunge 23% on heavy short bets", "date": "2026-12-30", "source": "Upstox", "url": "https://example.com/2"},
+    ]
+    kw = detect_event_keywords(headlines)
+    assert "F&O / derivatives event" in kw
+    assert "Exchange surveillance (ASM/GSM/T2T)" in kw
+    assert "Sharp selloff / circuit risk" in kw
+
+    brief = build_event_brief(
+        symbol="CUPID.NS",
+        close=405.0,
+        ext_sma200_pct=72.0,
+        heavy_down_days_10d=2,
+        stop_risk_pct=19.5,
+        as_of="2026-12-24",
+        use_llm=False,
+        news_fn=lambda sym: headlines,
+        earnings_fn=lambda sym, today=None: {"date": "2026-12-31", "days_away": 7},
+    )
+    assert brief["advisory_verdict"] == "REDUCE_SIZE"
+    assert any("Earnings in 7d" in f for f in brief["risk_flags"])
+    assert any("2 heavy down days" in f for f in brief["risk_flags"])
+    assert any("+72%" in f for f in brief["risk_flags"])
+    assert len(brief["headlines"]) == 2

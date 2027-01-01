@@ -203,6 +203,19 @@ export interface PaperBotHolding {
   alloc_verdict: string;
 }
 
+export interface PaperBotEventBrief {
+  advisory_verdict: string;
+  confidence: string;
+  risk_flags: string[];
+  summary: string;
+  earnings?: { date: string; days_away: number } | null;
+  earnings_backed?: string;
+  headlines: { title: string; date: string; source: string; url: string }[];
+  tape_flags?: { ext_sma200_pct?: number | null; heavy_down_days_10d?: number };
+  model?: string | null;
+  llm_used?: boolean;
+}
+
 export interface PaperBotPendingOrder {
   action: "BUY" | "SELL" | "TRIM";
   symbol: string;
@@ -216,6 +229,7 @@ export interface PaperBotPendingOrder {
   reason: string;
   rank: number | null;
   alloc_verdict?: string;
+  event_brief?: PaperBotEventBrief;
 }
 
 export interface PaperBotBenchmark {

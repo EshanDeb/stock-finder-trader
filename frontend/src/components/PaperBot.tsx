@@ -411,6 +411,42 @@ export default function PaperBot({ onOpenSymbol }: Props) {
                             )}
                           </td>
                         </tr>
+                        {o.action === "BUY" && o.event_brief && (
+                          <tr>
+                            <td colSpan={8} style={{ background: o.event_brief.advisory_verdict === "APPROVE" ? "#f8fafc" : "#fffbeb", paddingTop: 6, paddingBottom: 8 }}>
+                              <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", fontSize: 12 }}>
+                                <span className={`badge ${badgeForAction(o.event_brief.advisory_verdict)}`}>
+                                  Advisory: {o.event_brief.advisory_verdict}
+                                </span>
+                                {o.event_brief.risk_flags.map((rf) => (
+                                  <span key={rf} className="badge" style={{ background: "#fef3c7", color: "#92400e" }}>
+                                    {rf}
+                                  </span>
+                                ))}
+                                <span className="muted" style={{ flex: 1, minWidth: 200 }}>
+                                  {o.event_brief.summary}
+                                </span>
+                              </div>
+                              {o.event_brief.headlines && o.event_brief.headlines.length > 0 && (
+                                <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 4, fontSize: 11 }}>
+                                  {o.event_brief.headlines.slice(0, 3).map((h, hi) => (
+                                    <a
+                                      key={hi}
+                                      href={h.url}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="muted"
+                                      style={{ textDecoration: "underline" }}
+                                    >
+                                      [{h.date}] {h.title}
+                                      {h.source ? ` (${h.source})` : ""}
+                                    </a>
+                                  ))}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        )}
                         {o.action === "BUY" && vetoTarget === o.symbol && (
                           <tr>
                             <td colSpan={8} style={{ background: "#fff7f7" }}>

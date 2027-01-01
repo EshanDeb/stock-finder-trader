@@ -52,7 +52,7 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          EXTRA="--no-discord"
+          EXTRA="--no-discord --with-event-briefs"
           if [ "${{ github.event.inputs.with_gemini }}" = "true" ]; then
             EXTRA="$EXTRA --with-gemini"
           fi

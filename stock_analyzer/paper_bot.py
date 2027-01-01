@@ -53,6 +53,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_slots": 20,
     "max_deployed_pct": 1.0,
     "max_new_buys_per_day": 5,
+    "max_entry_rank": 15,
     "exit_rank": 40,
     "min_avg_value_cr": 10.0,
     "near_high_pct": 0.80,
@@ -504,6 +505,7 @@ def _compute_stock_snapshot(df: pd.DataFrame, bench_df: Optional[pd.DataFrame], 
     is_lc = (span <= 1e-6 * p["close"]) & (ret1 <= -0.045)
     lc_10d = bool(is_lc.tail(10).any())
     lc_today = bool(is_lc.iloc[-1])
+    heavy_down_days_10d = int((ret1 <= -0.04).tail(10).sum())
 
     # 20-day average traded value in Rs Crores
     traded_val = p["close"] * p["volume"]
@@ -537,6 +539,7 @@ def _compute_stock_snapshot(df: pd.DataFrame, bench_df: Optional[pd.DataFrame], 
         "avg_val_20_cr": avg_val_20_cr,
         "lc_10d": lc_10d,
         "lc_today": lc_today,
+        "heavy_down_days_10d": heavy_down_days_10d,
     }
 
 
@@ -625,6 +628,8 @@ def run_daily(
     as_of_override: Optional[str] = None,
     batch_sleep: float = 1.5,
     vetoes_override: Optional[dict[str, dict[str, Any]]] = None,
+    with_event_briefs: bool = False,
+    brief_fn=None,
 ) -> dict[str, Any]:
     """Execute one idempotent post-close daily cycle for the Rs 10L Paper Bot."""
     state_path, nav_path, trades_path = _paths(base_dir)
@@ -645,6 +650,7 @@ def run_daily(
     max_slots = int(cfg.get("max_slots", 20))
     max_deployed_pct = float(cfg.get("max_deployed_pct", 1.0))
     max_new_buys = int(cfg.get("max_new_buys_per_day", 5))
+    max_entry_rank = int(cfg.get("max_entry_rank", 15) or 0)
     exit_rank = int(cfg.get("exit_rank", 40))
     trim_above_pct = float(cfg.get("trim_above_pct", 0.10))
     trim_to_pct = float(cfg.get("trim_to_pct", 0.07))
@@ -1039,6 +1045,8 @@ def run_daily(
     for sym in passing_ranked:
         if free_slots <= 0 or buys_queued >= max_new_buys or avail_cash < half_slot:
             break
+        if max_entry_rank > 0 and rank_map.get(sym, 10_000) > max_entry_rank:
+            break
         if sym in holdings or sym in queued_syms or sym in active_vetoes:
             continue
         sn = snaps[sym]
@@ -1077,21 +1085,42 @@ def run_daily(
         if with_gemini and veto_note:
             reason += f" | Gemini: {verdict}"
         limit_px = round(c * (1.0 + buy_limit_buffer_pct), 2)
-        new_pending.append(
-            {
-                "action": "BUY",
-                "symbol": sym,
-                "signal_date": as_of,
-                "budget": round(budget, 2),
-                "est_price": round(c, 2),
-                "limit_price": limit_px,
-                "est_qty": int(budget / limit_px) if limit_px > 0 else 0,
-                "stop_ref": round(stop_ref, 2),
-                "reason": reason,
-                "rank": rk,
-                "alloc_verdict": verdict,
-            }
-        )
+        order_rec: dict[str, Any] = {
+            "action": "BUY",
+            "symbol": sym,
+            "signal_date": as_of,
+            "budget": round(budget, 2),
+            "est_price": round(c, 2),
+            "limit_price": limit_px,
+            "est_qty": int(budget / limit_px) if limit_px > 0 else 0,
+            "stop_ref": round(stop_ref, 2),
+            "reason": reason,
+            "rank": rk,
+            "alloc_verdict": verdict,
+        }
+        if with_event_briefs:
+            try:
+                from .event_brief import build_event_brief
+
+                bfn = brief_fn or build_event_brief
+                s200 = sn.get("sma_200")
+                ext_s200 = ((c / float(s200)) - 1.0) * 100.0 if (s200 and float(s200) > 0) else None
+                order_rec["event_brief"] = bfn(
+                    symbol=sym,
+                    close=c,
+                    ret_252_pct=(float(sn["ret_252"]) * 100.0) if sn.get("ret_252") is not None else None,
+                    rs_252_pct=(float(sn["rs_252"]) * 100.0) if sn.get("rs_252") is not None else None,
+                    pct_from_high=pct_from_high,
+                    stop_risk_pct=stop_risk_pct,
+                    avg_value_cr=sn.get("avg_val_20_cr"),
+                    ext_sma200_pct=ext_s200,
+                    heavy_down_days_10d=int(sn.get("heavy_down_days_10d", 0)),
+                    as_of=as_of,
+                    use_llm=True,
+                )
+            except Exception:
+                pass
+        new_pending.append(order_rec)
         avail_cash -= budget
         free_slots -= 1
         buys_queued += 1
@@ -1737,6 +1766,13 @@ def send_discord_notification(
                 lim_s = f" @ limit ₹{o['limit_price']:.2f}" if o.get("limit_price") else ""
                 stop_s = f" | stop ₹{o['stop_ref']:.0f}" if o.get("stop_ref") else ""
                 p_lines.append(f"`BUY ` **{sym}** {_inr(o.get('budget'))} (~{o.get('est_qty', 0)} sh){lim_s}{stop_s} [{verdict}]")
+                eb = o.get("event_brief")
+                if isinstance(eb, dict) and (eb.get("risk_flags") or eb.get("summary")):
+                    eb_v = eb.get("advisory_verdict", "APPROVE")
+                    flags_s = ", ".join(eb.get("risk_flags", [])[:3])
+                    tag = f" ({flags_s})" if flags_s else ""
+                    if eb_v != "APPROVE" or flags_s:
+                        p_lines.append(f"  ↳ ⚠️ Advisory `{eb_v}`{tag}: {str(eb.get('summary', ''))[:140]}")
             else:
                 p_lines.append(f"`{o['action']:<4}` **{sym}** x{o.get('qty', 0)} | {o.get('reason', '')}")
         pending_txt = _clip("\n".join(p_lines))
@@ -1839,6 +1875,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-discord", action="store_true", help="Skip sending Discord notification after --run")
     parser.add_argument("--test-discord", action="store_true", help="Send the latest snapshot to DISCORD_WEBHOOK_URL")
     parser.add_argument("--with-gemini", action="store_true", help="Enable Gemini Rs 50k/25k/0 veto gate on new BUY orders")
+    parser.add_argument("--with-event-briefs", action="store_true", help="Attach advisory news/earnings/event briefs to queued BUY orders")
     parser.add_argument("--no-refresh-universe", action="store_true", help="Skip weekly NSE CSV check")
     parser.add_argument("--capital", type=float, default=1_000_000.0)
     parser.add_argument("--slot-size", type=float, default=50_000.0)
@@ -1856,7 +1893,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"Initialized Paper Bot ledger in {PAPER_BOT_DIR}")
     if args.run:
-        snap = run_daily(with_gemini=args.with_gemini, refresh_universe=not args.no_refresh_universe)
+        snap = run_daily(
+            with_gemini=args.with_gemini,
+            with_event_briefs=args.with_event_briefs,
+            refresh_universe=not args.no_refresh_universe,
+        )
         print(snap["last_run_summary"])
         print(
             f"Equity: Rs {snap['equity']:,.0f} ({snap['total_return_pct']:+.2f}%) | "
