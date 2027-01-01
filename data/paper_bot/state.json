@@ -38,7 +38,7 @@
   "est_tax_total": 0.0,
   "total_costs": 1541.86,
   "last_run_date": "2027-01-01",
-  "last_run_at": "2027-01-01T12:56:50",
+  "last_run_at": "2027-01-01T17:38:15",
   "last_universe_size": 728,
   "last_screen_passed": 183,
   "last_universe_source": "universe_totalmarket.txt",
@@ -678,7 +678,7 @@
     }
   ],
   "last_veto_checks": [],
-  "last_run_summary": "As of 2027-01-01: scanned 728 stocks (183 passed screen) | filled 5 order(s), queued 1 for next open | SIP +\u20b950,000",
+  "last_run_summary": "As of 2027-01-01: scanned 728 stocks (183 passed screen) | filled 0 order(s), queued 1 for next open",
   "total_contributed": 1050000.0,
   "nav_units": 10511.501706,
   "veto_log": []
