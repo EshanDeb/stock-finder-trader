@@ -539,10 +539,10 @@ export default function Backtest({ strategies, defaultStrategy }: Props) {
                   <option key={p} value={p}>{presetLabels[p] || p}</option>
                 ))}
               </optgroup>
-              {strategies.filter((s) => !presets.includes(s.key)).length > 0 && (
-                <optgroup label="Saved & Built-in Strategies">
+              {strategies.filter((s) => s.custom && !presets.includes(s.key)).length > 0 && (
+                <optgroup label="Custom Strategies">
                   {strategies
-                    .filter((s) => !presets.includes(s.key))
+                    .filter((s) => s.custom && !presets.includes(s.key))
                     .map((s) => (
                       <option key={s.key} value={s.key}>{s.name}</option>
                     ))}

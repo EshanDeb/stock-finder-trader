@@ -489,12 +489,18 @@ PORTFOLIO_PRESET_LABELS: dict[str, str] = {
 }
 
 
+ACTIVE_PORTFOLIO_PRESETS: tuple[str, ...] = (
+    "momentum_12m",
+    "momentum_12m_frama_half",
+)
+
+
 @app.get("/backtest/universes")
 def backtest_universes() -> dict[str, Any]:
     return _sanitize(
         {
             "universes": list_universes(),
-            "portfolio_presets": list(PORTFOLIO_STRATEGIES),
+            "portfolio_presets": list(ACTIVE_PORTFOLIO_PRESETS),
             "portfolio_preset_labels": PORTFOLIO_PRESET_LABELS,
         }
     )

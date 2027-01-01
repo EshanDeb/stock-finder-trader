@@ -22,7 +22,7 @@ export default function App() {
   const [longMa, setLongMa] = useState<number>(200);
   const [strategies, setStrategies] = useState<StrategyInfo[]>([]);
   const [strategy, setStrategy] = useState<string>(
-    () => localStorage.getItem("sa_strategy") || "trend_breakout"
+    () => localStorage.getItem("sa_strategy") || "momentum_12m"
   );
   const [tab, setTab] = useState<Tab>("analyze");
   const [visited, setVisited] = useState<Record<Tab, boolean>>({
@@ -201,13 +201,32 @@ export default function App() {
                   aria-label="Strategy"
                 >
                   {strategies.length === 0 ? (
-                    <option value="trend_breakout">Trend Breakout</option>
+                    <option value="momentum_12m">12M Relative Momentum</option>
                   ) : (
-                    strategies.map((s) => (
-                      <option key={s.key} value={s.key}>
-                        {s.name}
-                      </option>
-                    ))
+                    <>
+                      {strategies.filter((s) => s.custom).length > 0 && (
+                        <optgroup label="Your Strategies">
+                          {strategies
+                            .filter((s) => s.custom)
+                            .map((s) => (
+                              <option key={s.key} value={s.key}>
+                                {s.name}
+                              </option>
+                            ))}
+                        </optgroup>
+                      )}
+                      {strategies.filter((s) => !s.custom).length > 0 && (
+                        <optgroup label="Legacy Built-ins">
+                          {strategies
+                            .filter((s) => !s.custom)
+                            .map((s) => (
+                              <option key={s.key} value={s.key}>
+                                {s.name}
+                              </option>
+                            ))}
+                        </optgroup>
+                      )}
+                    </>
                   )}
                 </select>
               </label>

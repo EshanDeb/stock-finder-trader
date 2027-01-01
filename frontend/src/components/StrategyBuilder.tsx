@@ -56,10 +56,23 @@ export default function StrategyBuilder({
   const [loading, setLoading] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [presets, setPresets] = useState<string[]>(["momentum_12m", "momentum_12m_frama_half"]);
+  const [presetLabels, setPresetLabels] = useState<Record<string, string>>({});
+  const [showLegacy, setShowLegacy] = useState<boolean>(false);
 
   useEffect(() => {
     setCompareSym(symbol);
   }, [symbol]);
+
+  useEffect(() => {
+    api
+      .backtestUniverses()
+      .then((res) => {
+        setPresets(res.portfolio_presets);
+        setPresetLabels(res.portfolio_preset_labels || {});
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     api
@@ -77,6 +90,38 @@ export default function StrategyBuilder({
   }, []);
 
   const customStrategies = strategies.filter((s) => s.custom);
+  const legacyStrategies = strategies.filter((s) => !s.custom && !presets.includes(s.key));
+  const customByKey = new Map(customStrategies.map((s) => [s.key, s]));
+  const activeRows = [
+    ...presets.map((k) => {
+      const customMatch = customByKey.get(k);
+      return {
+        key: k,
+        name: presetLabels[k] || customMatch?.name || k,
+        kind: k === "momentum_12m" ? "Live Paper Bot" : "Preset",
+        stopLabel: "4 ATR / 8 ATR",
+        description:
+          k === "momentum_12m"
+            ? "12M return > 0, RS vs Nifty > 0, above SMA200, monthly top-20 rank (exit >40 or <SMA200)."
+            : k === "momentum_12m_frama_half"
+            ? "Same 12M momentum rules with 0.5× slot size on new buys when FRAMA(26, 1.5) is not green."
+            : customMatch?.description || "Ranked portfolio preset",
+        custom: customMatch,
+      };
+    }),
+    ...customStrategies
+      .filter((s) => !presets.includes(s.key))
+      .map((s) => ({
+        key: s.key,
+        name: s.name,
+        kind: "Custom",
+        stopLabel: `${(s.stop_atr_mult ?? 3) > 0 ? `${s.stop_atr_mult ?? 3} ATR` : "Rule"} / ${
+          s.trail_atr_mult !== null && s.trail_atr_mult !== undefined ? `${s.trail_atr_mult} ATR` : "Rule exit"
+        }`,
+        description: s.description,
+        custom: s,
+      })),
+  ];
 
   const parseCurrentSpec = (): Record<string, unknown> => {
     const parsed = JSON.parse(specText);
@@ -461,29 +506,71 @@ export default function StrategyBuilder({
       )}
 
       <div className="card">
-        <h3>Saved Custom Strategies ({customStrategies.length})</h3>
-        {customStrategies.length === 0 ? (
-          <p className="muted" style={{ margin: 0 }}>
-            No custom strategies saved yet. Draft one above and click <strong>Save Strategy</strong>.
-          </p>
-        ) : (
-          <table>
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>Key</th>
-                <th>Stop / Trail</th>
-                <th>Description</th>
-                <th>Actions</th>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
+          <h3 style={{ margin: 0 }}>Your Strategies ({activeRows.length})</h3>
+          {legacyStrategies.length > 0 && (
+            <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
+              <input type="checkbox" checked={showLegacy} onChange={(e) => setShowLegacy(e.target.checked)} />
+              Show legacy built-ins ({legacyStrategies.length})
+            </label>
+          )}
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Type</th>
+              <th>Stop / Trail</th>
+              <th>Description</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {activeRows.map((row) => (
+              <tr key={row.key}>
+                <td>
+                  <strong>{row.name}</strong>
+                  <div className="muted" style={{ fontFamily: "monospace", fontSize: 11 }}>{row.key}</div>
+                </td>
+                <td style={{ whiteSpace: "nowrap" }}>
+                  <span className="badge">{row.kind}</span>
+                </td>
+                <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>
+                  <span className="badge">{row.stopLabel}</span>
+                </td>
+                <td className="muted">{row.description}</td>
+                <td style={{ whiteSpace: "nowrap" }}>
+                  {row.custom ? (
+                    <>
+                      <button type="button" className="chip" onClick={() => onUseStrategy(row.key, "replay")}>
+                        Replay
+                      </button>{" "}
+                      <button type="button" className="chip" onClick={() => onUseStrategy(row.key, "analyze")}>
+                        Analyze
+                      </button>{" "}
+                      <button type="button" className="chip" onClick={() => handleLoadForRefine(row.key)}>
+                        Refine
+                      </button>{" "}
+                      <button type="button" className="chip" onClick={() => handleDelete(row.key)}>
+                        Delete
+                      </button>
+                    </>
+                  ) : (
+                    <span className="muted" style={{ fontSize: 12 }}>Use in Backtest / Finder</span>
+                  )}
+                </td>
               </tr>
-            </thead>
-            <tbody>
-              {customStrategies.map((s) => (
-                <tr key={s.key}>
+            ))}
+            {showLegacy &&
+              legacyStrategies.map((s) => (
+                <tr key={s.key} style={{ opacity: 0.72 }}>
                   <td>
                     <strong>{s.name}</strong>
+                    <div className="muted" style={{ fontFamily: "monospace", fontSize: 11 }}>{s.key}</div>
                   </td>
-                  <td style={{ fontFamily: "monospace", fontSize: 12 }}>{s.key}</td>
+                  <td style={{ whiteSpace: "nowrap" }}>
+                    <span className="badge">Legacy</span>
+                  </td>
                   <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>
                     <span className="badge">
                       {(s.stop_atr_mult ?? 3) > 0 ? `${s.stop_atr_mult ?? 3} ATR` : "Rule"} /{" "}
@@ -499,19 +586,12 @@ export default function StrategyBuilder({
                     </button>{" "}
                     <button type="button" className="chip" onClick={() => onUseStrategy(s.key, "analyze")}>
                       Analyze
-                    </button>{" "}
-                    <button type="button" className="chip" onClick={() => handleLoadForRefine(s.key)}>
-                      Refine
-                    </button>{" "}
-                    <button type="button" className="chip" onClick={() => handleDelete(s.key)}>
-                      Delete
                     </button>
                   </td>
                 </tr>
               ))}
-            </tbody>
-          </table>
-        )}
+          </tbody>
+        </table>
       </div>
     </div>
   );

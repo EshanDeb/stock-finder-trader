@@ -121,9 +121,26 @@ export default function Replay({ symbol, strategy, strategies, onSymbolChange, o
               {strategies.length === 0 ? (
                 <option value={strategy}>{strategy}</option>
               ) : (
-                strategies.map((s) => (
-                  <option key={s.key} value={s.key}>{s.name}</option>
-                ))
+                <>
+                  {strategies.filter((s) => s.custom).length > 0 && (
+                    <optgroup label="Your Strategies">
+                      {strategies
+                        .filter((s) => s.custom)
+                        .map((s) => (
+                          <option key={s.key} value={s.key}>{s.name}</option>
+                        ))}
+                    </optgroup>
+                  )}
+                  {strategies.filter((s) => !s.custom).length > 0 && (
+                    <optgroup label="Legacy Built-ins">
+                      {strategies
+                        .filter((s) => !s.custom)
+                        .map((s) => (
+                          <option key={s.key} value={s.key}>{s.name}</option>
+                        ))}
+                    </optgroup>
+                  )}
+                </>
               )}
             </select>
           </label>
